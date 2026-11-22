@@ -93,17 +93,34 @@ func buildHandler(paramType reflect.Type) ArgHandler {
 			return v, nil
 		}
 
-	case paramType.Kind() == reflect.Int:
+	case isSignedInt(paramType.Kind()):
+		// int, int8, int16, int32 and int64 (and named types of them, e.g. an
+		// ID type): the next path value, parsed for the type's size.
 		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
 			if *argIndex >= len(argStrings) {
 				return reflect.Value{}, fmt.Errorf("missing parameter")
 			}
-			v, err := strconv.Atoi(argStrings[*argIndex])
+			v, err := strconv.ParseInt(argStrings[*argIndex], 10, paramType.Bits())
 			*argIndex++
 			if err != nil {
 				return reflect.Value{}, fmt.Errorf("invalid integer parameter")
 			}
-			return reflect.ValueOf(v), nil
+			return reflect.ValueOf(v).Convert(paramType), nil
+		}
+
+	case isUnsignedInt(paramType.Kind()):
+		// uint, uint8, uint16, uint32 and uint64: the next path value, which
+		// must not be negative.
+		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
+			if *argIndex >= len(argStrings) {
+				return reflect.Value{}, fmt.Errorf("missing parameter")
+			}
+			v, err := strconv.ParseUint(argStrings[*argIndex], 10, paramType.Bits())
+			*argIndex++
+			if err != nil {
+				return reflect.Value{}, fmt.Errorf("invalid integer parameter")
+			}
+			return reflect.ValueOf(v).Convert(paramType), nil
 		}
 
 	case paramType.Kind() == reflect.String:
@@ -385,4 +402,24 @@ func handleReturnValues(returnvalues []reflect.Value, w http.ResponseWriter, r *
 			fn(w, r)
 		} // others?
 	}
+}
+
+// isSignedInt reports whether kind is one of Go's signed integer kinds; such
+// a handler parameter gets the next path value (see getCallPlan).
+func isSignedInt(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return true
+	}
+	return false
+}
+
+// isUnsignedInt reports whether kind is one of Go's unsigned integer kinds
+// (uintptr is not a path value and is left out).
+func isUnsignedInt(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	}
+	return false
 }
