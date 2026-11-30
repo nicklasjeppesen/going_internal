@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nicklasjeppesen/going_internal/super/constants"
+	"github.com/nicklasjeppesen/going_internal/super/route"
 )
 
 type Engine struct {
@@ -100,6 +101,29 @@ func (e *Engine) registerCoreFunctions() {
 
 	e.funcs["csrf_token"] = func(data map[string]any) template.HTML {
 		return e.renderCsrf_Token(data)
+	}
+
+	// route gives the URL of a named route, e.g. {{route "posts.show" .Post}}
+	// or {{route "posts.show" .Workspace.ID .Post.ID}}; see route.URL. A wrong
+	// name or number of values fails the render instead of printing a broken
+	// link.
+	e.funcs["route"] = route.URL
+
+	// query builds a route.Query from key/value pairs, for a query string:
+	// {{route "posts.index" .Workspace (query "side" 2 "tag" .Tag)}}.
+	e.funcs["query"] = func(pairs ...any) (route.Query, error) {
+		if len(pairs)%2 != 0 {
+			return nil, fmt.Errorf("query needs key/value pairs, got %d values", len(pairs))
+		}
+		query := make(route.Query, len(pairs)/2)
+		for index := 0; index < len(pairs); index += 2 {
+			key, isString := pairs[index].(string)
+			if !isString {
+				return nil, fmt.Errorf("query: key %v is not a string", pairs[index])
+			}
+			query[key] = pairs[index+1]
+		}
+		return query, nil
 	}
 
 }

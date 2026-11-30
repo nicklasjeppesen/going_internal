@@ -4,16 +4,15 @@
 package customrouter
 
 import (
-	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"sync"
 	"time"
 
-	routeHelper "github.com/nicklasjeppesen/going_internal/super/customrouter/routeHelper"
-	global "github.com/nicklasjeppesen/going_internal/super/global"
 	middlewarestdlib "github.com/nicklasjeppesen/going_internal/super/middleware"
 	"github.com/nicklasjeppesen/going_internal/super/request"
+	"github.com/nicklasjeppesen/going_internal/super/route"
 )
 
 // Modifier defines a function signature that processes an HTTP response and request.
@@ -162,6 +161,7 @@ func (router *MyRouter) dispatch(httpType, path string, handlerOrController inte
 	}
 
 	newRoute := Route{
+		root:       root,
 		index:      len(root.Handlers),
 		path:       router.prefix + path,
 		httpType:   httpType,
@@ -210,6 +210,9 @@ func (router *MyRouter) HandleQuery(path string, handler request.Handler) *Route
 
 // Route represents a registered HTTP endpoint with its layout, method, handler,
 type Route struct {
+	// root is the router whose Handlers hold this route; with index it finds
+	// the route again (see current).
+	root *MyRouter
 	// Index: position in the webrouter list
 	index int
 	// path: Current URL path (already includes any Group()/Addprefix() prefixes)
@@ -227,6 +230,10 @@ type Route struct {
 
 	// maxBody, if set, replaces the server's request body limit for this route.
 	maxBody int64
+
+	// disabled routes are not registered (a Resource action left out by
+	// Only/Except).
+	disabled bool
 }
 
 // uploadReadTimeout is how long a route with MaxBody may take to receive its
@@ -240,8 +247,20 @@ const uploadReadTimeout = 15 * time.Minute
 //
 // It is applied before any middleware reads the body.
 func (router *Route) MaxBody(n int64) *Route {
-	router.maxBody = n
-	return router
+	current := router.current()
+	current.maxBody = n
+	return current
+}
+
+// current is the route as stored in the root router's Handlers. Get/Post/…
+// return a pointer into that slice, which goes stale once more routes are
+// added (the slice grows into new memory); going through root and index
+// makes Name, MaxBody and AddMiddleware change the real route even then.
+func (router *Route) current() *Route {
+	if router.root == nil || router.index >= len(router.root.Handlers) {
+		return router
+	}
+	return &router.root.Handlers[router.index]
 }
 
 // httpHandler is an internal helper that constructs a Route (with parameter
@@ -250,6 +269,7 @@ func (router *MyRouter) httpHandler(HTTPType string, path string, handler interf
 	root := router.rootRouter()
 
 	newRoute := Route{
+		root:       root,
 		index:      len(root.Handlers),
 		path:       router.prefix + path,
 		httpType:   HTTPType,
@@ -267,6 +287,7 @@ func (router *MyRouter) rawHandler(HTTPType string, path string, handler request
 	root := router.rootRouter()
 
 	newRoute := Route{
+		root:       root,
 		index:      len(root.Handlers),
 		path:       router.prefix + path,
 		httpType:   HTTPType,
@@ -314,52 +335,46 @@ func extractPathParams(pathTemplate string) []string {
 	return params
 }
 
-// Name assigns a unique lookup name to the Route.
-// It can be use the generate URL for a db model
+// Name gives the route a unique name, for making its URL with route.URL,
+// {{route "name" …}} in templates or Response.RedirectRoute. The name is
+// registered at once, so a name used by another route panics here, at
+// startup, and the URL works right away.
 func (router *Route) Name(name string) *Route {
-	router.name = name
-	return router
+	current := router.current()
+	if current.name != "" && current.name != name && !current.disabled {
+		route.Unregister(current.name)
+	}
+	current.name = name
+	if !current.disabled {
+		if err := route.Register(name, current.httpType, current.path); err != nil {
+			panic(err.Error())
+		}
+	}
+	return current
 }
 
 // AddMiddleware adds one or more route-specific middlewares to the Route.
 // These are processed sequentially before reaching the route's final handler.
 func (router *Route) AddMiddleware(middlewares ...middlewarestdlib.Middleware) *Route {
-	for _, middleware := range middlewares {
-		router.middleware = append(router.middleware, middleware)
-	}
-	return router
+	current := router.current()
+	current.middleware = append(current.middleware, middlewares...)
+	return current
 }
 
-// GetURL looks up a dynamic route by its assigned name and replaces its curly-brace
+// GetURL returns the URL of a named route with its placeholders filled in,
+// e.g. router.GetURL("posts.show", 1, 4). It is kept for older code; new code
+// should call route.URL (or customrouter.URL), which also returns the error
+// and takes models (route.Params) and maps.
 //
-// - parameters:
-//
-//   - name: name of the route, user want.
-//   - parameters: route path parameter, that shall be exchanges curly brackes in the url.
-//
-// - return:
-//   - (url, error) return (url, ""), if no errors, else empty string and error message.
+// On an unknown name or a wrong number of values it logs the error and
+// returns "".
 func (myrouter *MyRouter) GetURL(name string, parameters ...any) string {
-	var routeURL string = global.GetRouteNamedMap()[name]
-	if routeURL == "" {
+	u, err := route.URL(name, parameters...)
+	if err != nil {
+		log.Printf("customrouter: GetURL: %v", err)
 		return ""
 	}
-
-	var parameterAsStrings []string = routeHelper.ConvertToStrings(parameters)
-	var paraLenght int = len(parameterAsStrings)
-	routelenght := routeHelper.CountBracedParams(routeURL)
-
-	if paraLenght != routelenght {
-		fmt.Println("Not equal lenght")
-		return ""
-	}
-
-	if replacedRoute, err := routeHelper.ReplaceBracedParams(routeURL, parameterAsStrings); err != nil {
-		fmt.Println("error in replace route")
-		return ""
-	} else {
-		return replacedRoute
-	}
+	return u
 }
 
 // Addprefix prepends a prefix string to the router's existing prefix configuration.
@@ -386,11 +401,14 @@ func (myRouter *MyRouter) Addmiddleware(middleware middlewarestdlib.Middleware) 
 // injecting route-specific middleware chains along the way. Paths are already fully
 // resolved (prefixes baked in), so no extra prefix is applied here.
 func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
-	for _, route := range router.Handlers {
-		final := chain(chain(route.handler, route.middleware), router.middlewares)
+	for _, registeredRoute := range router.Handlers {
+		if registeredRoute.disabled {
+			continue
+		}
+		final := chain(chain(registeredRoute.handler, registeredRoute.middleware), router.middlewares)
 
-		maxBody := route.maxBody
-		r.HandleFunc(route.httpType+" "+route.path, func(w http.ResponseWriter, req *http.Request) {
+		maxBody := registeredRoute.maxBody
+		r.HandleFunc(registeredRoute.httpType+" "+registeredRoute.path, func(w http.ResponseWriter, req *http.Request) {
 			if maxBody > 0 {
 				request.SetBodyLimit(req, maxBody)
 				_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadReadTimeout))
@@ -398,7 +416,7 @@ func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
 			final(&request.Requestbase{W: w, R: req})
 		})
 
-		saveNamedRoutes(route)
+		saveNamedRoutes(registeredRoute)
 	}
 }
 
@@ -437,17 +455,18 @@ func chain(handler request.Handler, middlewares middlewarestdlib.MiddlewareGroup
 	return handler
 }
 
-// saveNamedRoutes registers a route's path into a global map if a name is provided.
-// It panics if a duplicate route name is encountered.
-func saveNamedRoutes(route Route) {
-	if route.name == "" {
+// saveNamedRoutes registers a route's name again when the routes are
+// registered on the mux. Route.Name has done it already, so normally this
+// changes nothing; it panics if another route has taken the name.
+func saveNamedRoutes(namedRoute Route) {
+	if namedRoute.disabled {
+		return
+	}
+	if namedRoute.name == "" {
 		return
 	}
 
-	_, exists := global.GetRouteNamedMap()[route.name]
-	if exists {
-		panic("double named values of name: " + route.name)
-	} else {
-		global.SetRouteNamedMap(route.name, route.path)
+	if err := route.Register(namedRoute.name, namedRoute.httpType, namedRoute.path); err != nil {
+		panic(err.Error())
 	}
 }

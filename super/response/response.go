@@ -8,6 +8,7 @@ import (
 
 	"github.com/gorilla/sessions"
 	"github.com/nicklasjeppesen/going_internal/super/constants"
+	"github.com/nicklasjeppesen/going_internal/super/route"
 	"github.com/nicklasjeppesen/going_internal/super/session"
 	. "github.com/nicklasjeppesen/going_internal/super/util"
 )
@@ -137,6 +138,76 @@ func (c *Response) Redirect(Url string) func(http.ResponseWriter, *http.Request)
 
 		http.Redirect(w, r, Url, 302)
 	}
+}
+
+// RedirectRoute redirects to a named route; Query and Fragment can be
+// chained on it:
+//
+//	return Response.RedirectRoute("posts.show", post)
+//	return Response.RedirectRoute("projects.archive", workspace).Fragment("papirkurv")
+//	return Response.RedirectRoute("todos.show").Param("workspace", 4).Param("id", 17).Query("vis", "flyt")
+//
+// The URL is made when the redirect runs (the values may come later in the
+// chain). An unknown name or a missing or extra value panics then, in the
+// same request – the panic-recovery middleware turns it into a 500 – instead
+// of sending the user to a broken link.
+func (c *Response) RedirectRoute(name string, params ...any) RouteRedirect {
+	return c.RedirectTo(route.To(name, params...))
+}
+
+// RedirectTo redirects to a route.Link, e.g. one a controller built with
+// c.Route(...). Query and Fragment can be chained on it, as on RedirectRoute.
+func (c *Response) RedirectTo(link route.Link) RouteRedirect {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if probe, isProbe := w.(*linkProbe); isProbe {
+			probe.link, probe.response = link, c
+			return
+		}
+		c.Redirect(link.String())(w, r) // String panics on a wrong route
+	}
+}
+
+// RouteRedirect is the reply of RedirectRoute: a plain
+// func(http.ResponseWriter, *http.Request), so it can be returned wherever a
+// controller returns one, with Param, Query and Fragment to change where it
+// goes.
+type RouteRedirect func(http.ResponseWriter, *http.Request)
+
+// Param fills one placeholder of the redirect by name, as route.Link.Param:
+// RedirectRoute("todos.show").Param("workspace", 4).Param("id", 17).
+func (redirect RouteRedirect) Param(name string, value any) RouteRedirect {
+	probe := redirect.probe()
+	return probe.response.RedirectTo(probe.link.Param(name, value))
+}
+
+// Query adds a query string to the redirect: key/value pairs or a
+// route.Query, as route.Link.Query.
+func (redirect RouteRedirect) Query(pairs ...any) RouteRedirect {
+	probe := redirect.probe()
+	return probe.response.RedirectTo(probe.link.Query(pairs...))
+}
+
+// Fragment sets the part after "#" of the redirect, as route.Link.Fragment.
+func (redirect RouteRedirect) Fragment(fragment string) RouteRedirect {
+	probe := redirect.probe()
+	return probe.response.RedirectTo(probe.link.Fragment(fragment))
+}
+
+// linkProbe asks a RouteRedirect for its link and response: RedirectTo's func
+// fills it in instead of redirecting when it is passed as the writer.
+type linkProbe struct {
+	http.ResponseWriter // never used
+	link                route.Link
+	response            *Response
+}
+
+func (redirect RouteRedirect) probe() *linkProbe {
+	probe := &linkProbe{}
+	redirect(probe, nil)
+	if probe.response == nil {
+		panic("response: Param, Query and Fragment work only on a RouteRedirect made by RedirectRoute or RedirectTo")
+	}
+	return probe
 }
 
 func (c *Response) Back() func(http.ResponseWriter, *http.Request) {
