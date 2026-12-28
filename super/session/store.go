@@ -21,12 +21,13 @@ var (
 // Store returns the cookie store, created on first use (after .env is loaded).
 //
 // The cookie is both signed and encrypted (AES-256), so its content can't be
-// read or changed in the browser. Both keys are derived from APP_KEY. It is
+// read or changed in the browser. Both keys are derived from APP_KEY (see
+// util.AppKey). It is
 // HttpOnly (not readable from JavaScript), SameSite=Lax and Secure (unless
 // APP_URL is plain http).
 func Store() *sessions.CookieStore {
 	storeOnce.Do(func() {
-		appKey := util.GetEnv(constants.APP_Key, "")
+		appKey := util.AppKey()
 		hashKey := sha256.Sum256([]byte("going-session-auth:" + appKey))
 		blockKey := sha256.Sum256([]byte("going-session-encrypt:" + appKey))
 

@@ -23,6 +23,7 @@ import (
 
 	middleware "github.com/nicklasjeppesen/going_internal/super/middleware"
 	"github.com/nicklasjeppesen/going_internal/super/request"
+	"github.com/nicklasjeppesen/going_internal/super/util"
 
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq" // PostgreSQL driver
@@ -62,9 +63,13 @@ func (app App) RegisterCustomRules(rules map[string]func(fl validator.FieldLevel
 	}
 }
 
-// NewApp creates, configures, and returns a pointer to a new App instance.
-// It initializes the router, background scheduler, and automatically loads the .env file.
+// Start runs the HTTP server until the process is asked to stop. It refuses to
+// start without an APP_KEY, which login tokens and session cookies are signed
+// with.
 func (app App) Start() {
+	if err := util.CheckAppKey(); err != nil {
+		log.Fatal(err)
+	}
 
 	// 1. Setup services
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
