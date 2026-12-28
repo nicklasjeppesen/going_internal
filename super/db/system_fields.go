@@ -93,8 +93,8 @@ func (dbsys *SystemFields) PrimaryKeyName() string {
 // checkValue finds the holder for one column: a custom column first, then a
 // system column. It builds only that one holder instead of the full maps.
 func (dbsys *SystemFields) checkValue(key string) (types.ValueHolder, error) {
-	if ptr, ok := dbsys.Columns[key]; ok {
-		return f(ptr), nil
+	if _, ok := dbsys.Columns[key]; ok {
+		return f(dbsys.mapping(key)), nil
 	}
 	if val, ok := dbsys.systemHolder(key); ok {
 		return val, nil
@@ -104,7 +104,7 @@ func (dbsys *SystemFields) checkValue(key string) (types.ValueHolder, error) {
 
 // look for a a given value first for system, then for Custom defined value
 func (dbsys *SystemFields) Value(key string) (any, error) {
-	if cast, ok := dbsys.Columns[key].(Cast); ok {
+	if cast, ok := dbsys.mapping(key).(Cast); ok {
 		return cast.ToDatabase()
 	}
 	if val, err := dbsys.checkValue(key); err == nil {
@@ -128,7 +128,7 @@ func (dbsys *SystemFields) Values() map[string]types.ValueHolder {
 
 // Check if a given value
 func (dbsys *SystemFields) SetValue(key string, value any) error {
-	if cast, ok := dbsys.Columns[key].(Cast); ok {
+	if cast, ok := dbsys.mapping(key).(Cast); ok {
 		return cast.FromDatabase(value)
 	}
 	if val, err := dbsys.checkValue(key); err == nil {
@@ -309,7 +309,10 @@ func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []an
 	var readErrors []error
 	for index, key := range keys {
 		var value = *(values[index].(*any))
-		if cast, ok := dbsys.Columns[key].(Cast); ok {
+		if _, ok := dbsys.Columns[key].(indexField); ok {
+			continue // only written, see BlindIndex
+		}
+		if cast, ok := dbsys.mapping(key).(Cast); ok {
 			err := cast.FromDatabase(value)
 			if err != nil {
 				readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, err))
@@ -336,8 +339,8 @@ func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []an
 // Creating the DBMapper for setting and getting columns value
 func (dbsys *SystemFields) DBSetUp() types.DBMapper {
 	var DBMapper = map[string]types.ValueHolder{}
-	for columnName, valuePointer := range dbsys.Columns {
-		DBMapper[columnName] = f(valuePointer)
+	for columnName := range dbsys.Columns {
+		DBMapper[columnName] = f(dbsys.mapping(columnName))
 	}
 	return types.DBMapper{ValueHolder: DBMapper}
 }

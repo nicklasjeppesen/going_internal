@@ -46,4 +46,6 @@ type IDrivers interface {
 	// support functions
 	CreateMigrationTable() string
 	Migrate(scriptpath string) error
+	Rollback(scriptpath string, steps int) error // steps 0: the last batch
+	MigrationStatus(scriptpath string) ([]MigrationStatus, error)
 }

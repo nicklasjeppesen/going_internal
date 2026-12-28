@@ -23,6 +23,8 @@ func GetCommands() []*cobra.Command {
 		commands.ControllerAPICmd,
 		commands.ModelCmd,
 		migrate.MigrateCmd,
+		migrate.RollbackCmd,
+		migrate.StatusCmd,
 		migration.MigrationCmd,
 		commands.HubCmd,
 		commands.MiddlewareCmd,

@@ -26,7 +26,7 @@ func CreateMigration(cmd *cobra.Command, args []string) {
 	timestamp := time.Now().Format("20060102150405")
 	util.LoadEnv()
 	driver := util.GetEnv("DB_CONNECTION", "")
-	stubPath := "migration/migration_" + driver + ".sql.stub"
+	stubPath := "migration/migration_" + strings.ToLower(driver) + ".sql.stub"
 
 	stub := stubs.StubDetails{
 		Name:        stubPath,

@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -372,87 +369,29 @@ func (parent *PostgresDB) CreateMigrationTable() string {
 		CREATE TABLE IF NOT EXISTS migrations (
 			id SERIAL PRIMARY KEY,
 			filename TEXT UNIQUE NOT NULL,
-			applied_at TIMESTAMP NOT NULL DEFAULT now()
+			applied_at TIMESTAMP NOT NULL DEFAULT now(),
+			batch INTEGER NOT NULL DEFAULT 0
 		);
 	`
 }
 
-// TODO implement
-func (parent *PostgresDB) Migrate(scriptpath string) error {
-
-	db := parent.Open(parent.connectionString) // shared pool – not closed
-
-	// Testing the connnection to the postgres DB
-	if err := db.Ping(); err != nil {
-		log.Fatalf("Error connecting to the database: %v", err)
-	}
-
-	// 2. Make sure the migration table exists
-	_, err := db.Exec(parent.CreateMigrationTable())
-	if err != nil {
-		log.Fatalf("Error connecting to migration table: %v", err)
-	}
-
-	// 3. Import the new files
-	err = parent.LoadMigrationFile(scriptpath, db)
-	if err != nil {
-		return fmt.Errorf("migration failed: %w", err)
-	}
-
-	fmt.Println("All Migrations executed successfully")
-	return nil
+// Migrate runs the migrations in folder that haven't run yet.
+func (parent *PostgresDB) Migrate(folder string) error {
+	return runMigrations(parent, folder)
 }
 
-func (parent *PostgresDB) LoadMigrationFile(basePath string, db *sql.DB) error {
-	files, err := os.ReadDir(basePath)
-	if err != nil {
-		log.Fatalf("Could not read the folder: %v", err)
-	}
+// Rollback undoes the last steps migrations, or with 0 the ones the last
+// Migrate ran.
+func (parent *PostgresDB) Rollback(folder string, steps int) error {
+	return rollbackMigrations(parent, folder, steps)
+}
 
-	// Only *.sql files
-	var migrations []string
-	for _, f := range files {
-		if !f.IsDir() && strings.ToLower(filepath.Ext(f.Name())) == ".sql" {
-			migrations = append(migrations, f.Name())
-		}
-	}
+// MigrationStatus lists the migrations and whether they have run.
+func (parent *PostgresDB) MigrationStatus(folder string) ([]types.MigrationStatus, error) {
+	return migrationStatus(parent, folder)
+}
 
-	// Sorts in ASC order
-	sort.Strings(migrations)
-
-	// Run migration
-	for _, m := range migrations {
-		// Check if the file exists
-		var migrationAlreadyRun bool
-		err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM migrations WHERE filename = $1)", m).Scan(&migrationAlreadyRun)
-		if err != nil {
-			log.Fatalf("Error checking migration table: %v", err)
-		}
-
-		if migrationAlreadyRun {
-			continue
-		}
-
-		fmt.Printf("Running migration: %s\n", m)
-
-		fullPath := filepath.Join(basePath, m)
-		sqlBytes, err := os.ReadFile(fullPath)
-		if err != nil {
-			log.Fatalf("Could not read %s: %v", m, err)
-		}
-
-		// Run SQL-script
-		_, err = db.ExecContext(parent.ctx, string(sqlBytes))
-		if err != nil {
-			return fmt.Errorf("error executing SQL in %s: %w", m, err)
-		}
-
-		// Insert into the migration table
-		_, err = db.Exec("INSERT INTO migrations (filename) VALUES ($1)", m)
-		if err != nil {
-			return fmt.Errorf("error inserting %s into migrations table: %w", m, err)
-		}
-	}
-
-	return nil
+func (parent *PostgresDB) withMigrator(folder string, run func(*migrator) error) error {
+	database := parent.Open(parent.connectionString) // shared pool, not closed
+	return migrate(parent.ctx, database, parent.CreateMigrationTable(), folder, run)
 }

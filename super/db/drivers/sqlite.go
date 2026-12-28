@@ -7,9 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"os"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -425,91 +422,33 @@ func (parent *SQLite) CreateMigrationTable() string {
 		CREATE TABLE IF NOT EXISTS migrations (
 			id INTEGER PRIMARY key,
 			filename TEXT UNIQUE NOT NULL,
-			applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+			applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			batch INTEGER NOT NULL DEFAULT 0
 		);
 	`
 }
 
-func (parent *SQLite) Migrate(scriptpath string) error {
-
-	// 1. Get DB
-	var dbpath = util.GetEnv(constants.DB_PATH, "")
-	db, err := sql.Open("sqlite3", dbpath)
-	if err != nil {
-		log.Fatalf("Error trying opening the database: %v", err)
-	}
-
-	defer db.Close()
-
-	// 2. Make sure the migration table do exists in the DB
-	_, err = db.Exec(parent.CreateMigrationTable())
-	if err != nil {
-		log.Fatalf("Error connection to migration tabel: %v", err)
-	}
-
-	// 3. migrate the new files.
-	err = parent.LoadMigrationFile(scriptpath, db)
-	if err != nil {
-		return fmt.Errorf("migration failed: %w", err)
-	}
-
-	fmt.Println("All Migration executed successfully")
-	return nil
-
+// Migrate runs the migrations in folder that haven't run yet.
+func (parent *SQLite) Migrate(folder string) error {
+	return runMigrations(parent, folder)
 }
 
-func (parent *SQLite) LoadMigrationFile(basePath string, db *sql.DB) error {
+// Rollback undoes the last steps migrations, or with 0 the ones the last
+// Migrate ran.
+func (parent *SQLite) Rollback(folder string, steps int) error {
+	return rollbackMigrations(parent, folder, steps)
+}
 
-	files, err := os.ReadDir(basePath)
+// MigrationStatus lists the migrations and whether they have run.
+func (parent *SQLite) MigrationStatus(folder string) ([]types.MigrationStatus, error) {
+	return migrationStatus(parent, folder)
+}
+
+func (parent *SQLite) withMigrator(folder string, run func(*migrator) error) error {
+	database, err := sql.Open("sqlite3", util.GetEnv(constants.DB_PATH, ""))
 	if err != nil {
-		log.Fatalf("Could not read the folder: %v", err)
+		return err
 	}
-
-	// Filtering only *.SQL
-	var migrations []string
-	for _, f := range files {
-		if !f.IsDir() && strings.ToLower(filepath.Ext(f.Name())) == ".sql" {
-			migrations = append(migrations, f.Name())
-		}
-	}
-
-	// Sorting in ASC order
-	sort.Strings(migrations)
-
-	// Running each migration
-	for _, m := range migrations {
-
-		// Check if the file already exists in the migration table
-		var migrationAlreadyRun bool
-		err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM migrations WHERE filename = $1)", m).Scan(&migrationAlreadyRun)
-		if err != nil {
-			log.Fatalf("Error by checking migration tabel: %v", err)
-		}
-
-		if migrationAlreadyRun {
-			continue
-		}
-
-		fmt.Printf("Running migration: %s\n", m)
-
-		fullPath := filepath.Join(basePath, m)
-		sqlBytes, err := os.ReadFile(fullPath)
-		if err != nil {
-			log.Fatalf("Could not read %s: %v", m, err)
-		}
-
-		_, err = db.ExecContext(parent.ctx, string(sqlBytes))
-		if err != nil {
-			return fmt.Errorf("error executing SQL in %s: %w", m, err)
-		}
-
-		// insert into the migration table
-		_, err = db.Exec("INSERT INTO migrations (filename) VALUES ($1)", m)
-		if err != nil {
-			return fmt.Errorf("error inserting %s into migrations table: %w", m, err)
-		}
-	}
-
-	return nil
-
+	defer database.Close()
+	return migrate(parent.ctx, database, parent.CreateMigrationTable(), folder, run)
 }

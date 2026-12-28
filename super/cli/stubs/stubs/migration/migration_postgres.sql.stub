@@ -1,8 +1,4 @@
-
--- -------------------------------------------------------------
-
--- This script only contains the table creation statements and does not fully represent the table in database. It's still missing: indices, triggers. Do not use it as backup.
-
+-- +up
 -- Sequences
 CREATE SEQUENCE IF NOT EXISTS untitled_table_id_seq;
 
@@ -15,3 +11,6 @@ CREATE TABLE "public"."{{.Model}}" (
     
     PRIMARY KEY ("id")
 );
+
+-- +down
+DROP TABLE IF EXISTS "public"."{{.Model}}";

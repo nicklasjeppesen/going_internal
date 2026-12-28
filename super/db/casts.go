@@ -29,7 +29,8 @@ import (
 // cast of your own; it holds a pointer to the property.
 type Cast interface {
 	// ToDatabase is the value to write: nil for NULL, else a string, int64,
-	// float64, bool, []byte or time.Time.
+	// float64, bool, []byte or time.Time. The same property must always give
+	// the same value: that is how Update sees whether it was changed.
 	ToDatabase() (any, error)
 
 	// FromDatabase sets the property from a value read, which is nil for NULL.

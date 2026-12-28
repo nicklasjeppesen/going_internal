@@ -63,20 +63,31 @@ func writtenRow(model any) {
 }
 
 func (dbsys *SystemFields) columnToWrite(column string) (any, error) {
-	value, err := dbsys.Value(column)
+	if index, ok := dbsys.Columns[column].(indexField); ok {
+		return dbsys.indexToWrite(column, index)
+	}
 	if loaded, unchanged := dbsys.unchangedColumn(column); unchanged {
 		if loaded.readError != nil {
 			return nil, fmt.Errorf("its value couldn't be read and would be lost: %w", loaded.readError)
 		}
 		return nil, nil
 	}
-	return value, err
+	return dbsys.Value(column)
+}
+
+// currentValue is what tells whether the column's property has been changed:
+// the value it is written as, unless the cast has a better one.
+func (dbsys *SystemFields) currentValue(column string) writtenValue {
+	if cast, ok := dbsys.Columns[column].(interface{ currentValue() any }); ok {
+		return writtenValue{value: cast.currentValue()}
+	}
+	value, err := dbsys.Value(column)
+	return writtenValue{value, err}
 }
 
 // loadedAs is the column as it is now, just after it was loaded.
 func (dbsys *SystemFields) loadedAs(column string, readError error) loadedColumn {
-	value, err := dbsys.Value(column)
-	return loadedColumn{written: writtenValue{value, err}, readError: readError}
+	return loadedColumn{written: dbsys.currentValue(column), readError: readError}
 }
 
 // unchangedColumn is the remembered column when its property hasn't been
@@ -86,8 +97,7 @@ func (dbsys *SystemFields) unchangedColumn(column string) (loadedColumn, bool) {
 	if !ok {
 		return loadedColumn{}, false
 	}
-	value, err := dbsys.Value(column)
-	return loaded, loaded.written.equals(writtenValue{value, err})
+	return loaded, loaded.written.equals(dbsys.currentValue(column))
 }
 
 // forgetChangedColumns forgets the columns that now hold a value, so setting

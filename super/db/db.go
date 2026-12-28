@@ -82,6 +82,12 @@ type ParentDB[T IDB[T]] struct {
 	dbconn    DBTX
 	ctx       context.Context
 	readError error // why the last Get or First failed, see Err
+
+	// queryError is why the query can't run at all, see rejectQuery.
+	queryError error
+
+	// inCallback is true while the model's callbacks run, see runCallbacks.
+	inCallback bool
 }
 
 type DataResponse[T any] struct {
@@ -205,7 +211,9 @@ func (parent *ParentDB[T]) SetDbConn(conn DBTX) {
 }
 
 func (parent *ParentDB[T]) Or(column string, value any) T {
-	parent.creator.Driver.Or_(column, value)
+	if parent.canSearch(column) {
+		parent.creator.Driver.Or_(column, value)
+	}
 	return *parent.dbChild
 }
 
@@ -229,12 +237,18 @@ func (parent *ParentDB[T]) WithCount(relation ...string) T {
 //
 //	open, err := Todo{}.DB(ctx).Where("completed_at", "").Count()
 func (parent *ParentDB[T]) Count() (int64, error) {
+	if parent.queryError != nil {
+		return 0, parent.queryError
+	}
 	return parent.creator.Driver.Count_(parent.DbConn())
 }
 
 // Exists is true when the query matches at least one row (it stops at the
 // first).
 func (parent *ParentDB[T]) Exists() (bool, error) {
+	if parent.queryError != nil {
+		return false, parent.queryError
+	}
 	return parent.creator.Driver.Exists_(parent.DbConn())
 }
 
@@ -243,6 +257,9 @@ func (parent *ParentDB[T]) Exists() (bool, error) {
 //
 //	perList, err := Todo{}.DB(ctx).WhereIn("todolist_id", ids).CountBy("todolist_id")
 func (parent *ParentDB[T]) CountBy(column string) (map[any]int64, error) {
+	if !parent.canSearch(column) || parent.queryError != nil {
+		return nil, parent.queryError
+	}
 	return parent.creator.Driver.CountBy_(parent.DbConn(), column)
 }
 
@@ -252,7 +269,9 @@ func (parent *ParentDB[T]) CountBy(column string) (map[any]int64, error) {
 //
 //	Ex. Where("id", ">", 2) -> where id > 2
 func (parent *ParentDB[T]) Where(column string, value ...any) T {
-	parent.creator.Driver.Where_(column, value)
+	if parent.canSearch(column) {
+		parent.creator.Driver.Where_(column, value)
+	}
 	return *parent.dbChild
 }
 
@@ -262,7 +281,9 @@ func (parent *ParentDB[T]) WhereMorph(column string, value ...any) T {
 }
 
 func (parent *ParentDB[T]) WhereIn(column string, values []any) T {
-	parent.creator.Driver.WhereIn_(column, values)
+	if parent.canSearch(column) {
+		parent.creator.Driver.WhereIn_(column, values)
+	}
 	return *parent.dbChild
 }
 
@@ -292,12 +313,16 @@ func (parent *ParentDB[T]) OffSet(limit int) T {
 }
 
 func (parent *ParentDB[T]) OrderByDesc(column string) T {
-	parent.creator.Driver.OrderByDesc_(column)
+	if parent.canSearch(column) {
+		parent.creator.Driver.OrderByDesc_(column)
+	}
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) OrderBy(column string) T {
-	parent.creator.Driver.OrderBy_(column)
+	if parent.canSearch(column) {
+		parent.creator.Driver.OrderBy_(column)
+	}
 	return *parent.dbChild
 }
 
@@ -315,10 +340,15 @@ func (parent *ParentDB[T]) SaveNonGenerics() (IRepository, error) {
 	return parent.Save()
 }
 
+// Save inserts the model as a new row and fills in its id, created_at and
+// updated_at. BeforeSave and BeforeCreate run first (see callbacks.go).
 func (parent *ParentDB[T]) Save() (T, error) {
 	var _db = parent.DbConn()
 
 	var object = (*parent.dbChild)
+	if err := parent.runCallbacks("BeforeSave", "BeforeCreate"); err != nil {
+		return object, fmt.Errorf("insert into %s: %w", object.GetTable(), err)
+	}
 	var keys = object.GetKeys()
 	values, err := columnsToWrite(object, keys)
 	if err != nil {
@@ -366,6 +396,10 @@ func (parent *ParentDB[T]) GetNonGeneric() []IRepository {
 * when the query failed: Err tells the two apart.
  */
 func (parent *ParentDB[T]) First() T {
+	if parent.queryError != nil {
+		parent.readError = parent.queryError
+		return *parent.dbChild
+	}
 	var _db = parent.DbConn()
 
 	// Run SELECT query
@@ -506,6 +540,10 @@ func (parent *ParentDB[T]) Err() error {
 // Get returns the rows the query matches. The list is also empty when the
 // query failed: see Err.
 func (parent *ParentDB[T]) Get() Collection[T] {
+	if parent.queryError != nil {
+		parent.readError = parent.queryError
+		return Collection[T]{}
+	}
 
 	var _db = parent.DbConn()
 
@@ -559,11 +597,16 @@ func (parent *ParentDB[T]) writeDriver() IDrivers {
 }
 
 // Update writes all the model's columns to its own row (WHERE id = …), no
-// matter which conditions it was loaded with.
+// matter which conditions it was loaded with. BeforeSave and BeforeUpdate run
+// first (see callbacks.go).
 func (parent *ParentDB[T]) Update() error {
 
 	child := *parent.dbChild
 	var _db = parent.DbConn()
+	var id = child.PrimaryKey()
+	if err := parent.runCallbacks("BeforeSave", "BeforeUpdate"); err != nil {
+		return fmt.Errorf("update %s: %w", child.GetTable(), err)
+	}
 
 	var customColumns = (*parent.dbChild).GetKeys() // custom columns
 	values, err := columnsToWrite(child, customColumns)
@@ -572,7 +615,6 @@ func (parent *ParentDB[T]) Update() error {
 	}
 	customColumns = append(customColumns, "updated_at")
 	values = append(values, time.Now())
-	var id = child.PrimaryKey()
 	if err := parent.writeDriver().Where_("id", []any{id}).Update_(_db, customColumns, values); err != nil {
 		return err
 	}
@@ -581,8 +623,9 @@ func (parent *ParentDB[T]) Update() error {
 }
 
 // Delete deletes the model's own row, no matter which conditions it was loaded
-// with. On a query that isn't a loaded model (it has no id), it deletes every
-// row the conditions match.
+// with. BeforeDelete runs first (see callbacks.go). On a query that isn't a
+// loaded model (it has no id), it deletes every row the conditions match, and
+// no callbacks run.
 func (parent *ParentDB[T]) Delete() error {
 
 	child := *parent.dbChild
@@ -590,7 +633,13 @@ func (parent *ParentDB[T]) Delete() error {
 	var _db = parent.DbConn()
 
 	if primaryKey == nil {
+		if parent.queryError != nil {
+			return parent.queryError
+		}
 		return parent.creator.Driver.Delete_(_db, nil)
+	}
+	if err := parent.runCallbacks("BeforeDelete"); err != nil {
+		return fmt.Errorf("delete from %s: %w", child.GetTable(), err)
 	}
 	return parent.writeDriver().Delete_(_db, primaryKey)
 }
