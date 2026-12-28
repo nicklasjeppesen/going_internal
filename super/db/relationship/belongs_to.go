@@ -1,6 +1,7 @@
 package relationship
 
 import (
+	"errors"
 	"fmt"
 
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
@@ -16,6 +17,7 @@ type BelongsTo[T IDBConnection[T]] struct {
 	relation        ISystemFields
 	relationToEntiy IRepository
 	callerMeethod   string
+	loadError       error // why the last Load or LoadMany failed
 }
 
 func (belong *BelongsTo[T]) Attach(relation IRepository) error {
@@ -57,6 +59,11 @@ func (belong *BelongsTo[T]) Item() T {
 
 }
 
+// Err is why the last Load or LoadMany failed, or nil.
+func (belong *BelongsTo[T]) Err() error {
+	return belong.loadError
+}
+
 func (belong *BelongsTo[T]) Load() {
 	parent := belong.relationToEntiy
 	belong.setparent(parent) // Setting Foreign key
@@ -72,14 +79,15 @@ func (belong *BelongsTo[T]) Load() {
 	var driver = belong.Holder.DBConnection().Driver
 	driver.SetTable(belong.Holder.GetTable())
 	var values = driver.Where_(belong.localKey, []any{foreignKeyValue}).First_(dbconn, accKeys)
-	belong.Holder.AddDBVal(keys, syskeys, values)
+	belong.loadError = driver.ReadError_()
+	belong.loadError = errors.Join(belong.loadError, belong.Holder.AddDBVal(keys, syskeys, values))
 
 	parent.SetRelationshipHolder(belong.callerMeethod, belong.Holder)
 
 	// Eager-load nested relations requested on the holder (e.g. .WithUser())
 	if values != nil {
 		for _, relation := range belong.Holder.GetWith() {
-			LoadSingle(belong.Holder, relation)
+			belong.loadError = errors.Join(belong.loadError, LoadSingle(belong.Holder, relation))
 		}
 	}
 }
@@ -114,16 +122,17 @@ func (belong *BelongsTo[T]) LoadMany(parents []ISystemFields, relationkey string
 	driver.SetTable(belong.Holder.GetTable())
 
 	var values = driver.WhereIn_(belong.localKey, localIds).Get_(dbconn, accKeys)
+	belong.loadError = driver.ReadError_()
 
 	var relationships = make([]ISystemFields, len(values))
 	for i := range relationships {
 
 		temp := belong.Holder.CopySelf()
-		temp.AddDBVal(keys, syskeys, values[i])
+		belong.loadError = errors.Join(belong.loadError, temp.AddDBVal(keys, syskeys, values[i]))
 
 		// Eager-load nested relations requested on the holder (e.g. .WithUser())
 		for _, relation := range belong.Holder.GetWith() {
-			LoadSingle(temp, relation)
+			belong.loadError = errors.Join(belong.loadError, LoadSingle(temp, relation))
 		}
 
 		relationships[i] = temp

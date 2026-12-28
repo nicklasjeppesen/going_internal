@@ -13,6 +13,8 @@ type IDrivers interface {
 	Where_(column string, value []any) IDrivers
 	Or_(column string, value any) IDrivers
 	WhereIn_(column string, values []any) IDrivers
+	WhereNull_(column string) IDrivers
+	WhereNotNull_(column string) IDrivers
 	SetTable(table string)
 	OrderBy_(column string)
 	OrderByDesc_(column string)
@@ -21,12 +23,17 @@ type IDrivers interface {
 	LockForUpdate_()
 	SharedLock_()
 
+	// Clone returns a driver for the same database without any table or
+	// conditions, for a query that must not inherit this one's.
+	Clone() IDrivers
+
 	// Terminate functions. Database errors are returned (or, for the read
-	// functions, logged with an empty result) — never fatal, so one failing
-	// query only fails its own request.
+	// functions, logged with an empty result and kept for ReadError_) — never
+	// fatal, so one failing query only fails its own request.
 	Get_(_db DBTX, columns []string) [][]any
 	Save_(_db DBTX, columns []string, values []any, returningValues []string) ([]any, error)
 	First_(_db DBTX, columns []string) []any // returning columns
+	ReadError_() error                       // why the last Get_ or First_ failed, or nil (no rows is not an error)
 	Update_(_db DBTX, columns []string, values []any) error
 	Delete_(_db DBTX, id any) error
 

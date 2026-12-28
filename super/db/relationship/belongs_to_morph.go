@@ -1,6 +1,7 @@
 package relationship
 
 import (
+	"errors"
 	"fmt"
 
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
@@ -130,6 +131,7 @@ type BelongsToMorphRelation[T IRepository] struct {
 	relations       func(relationName string) IRepository
 	relationToEntiy IRepository
 	callerMeethod   string
+	loadError       error // why the last Load or LoadMany failed
 }
 
 func (belong *BelongsToMorphRelation[T]) Attach(parent IRepository) error {
@@ -152,12 +154,24 @@ func (belong *BelongsToMorphRelation[T]) LocalKey(column string) *BelongsToMorph
 	return belong
 }
 
+// Err is why the last Load or LoadMany failed, or nil.
+func (belong *BelongsToMorphRelation[T]) Err() error {
+	return belong.loadError
+}
+
 func (belong *BelongsToMorphRelation[T]) Load() {
 	parent := belong.relationToEntiy
-	ForeignTypeName, _ := parent.Value(belong.morph + "_type")
+	belong.loadError = nil
+	ForeignTypeValue, _ := parent.Value(belong.morph + "_type")
 	ForeignTypeId, _ := parent.Value(belong.morph + "_id")
-	modeltemplate := belong.relations(ForeignTypeName.(string)).CopySelf()
-	var model = modeltemplate.WhereNonGeneric(belong.localKey, ForeignTypeId).FirstNonGeneric()
+	ForeignTypeName, ok := ForeignTypeValue.(string)
+	if !ok {
+		return // NULL: the model belongs to nothing
+	}
+	modeltemplate := belong.relations(ForeignTypeName).CopySelf()
+	query := modeltemplate.WhereNonGeneric(belong.localKey, ForeignTypeId)
+	var model = query.FirstNonGeneric()
+	belong.loadError = query.Err()
 	parent.SetRelationshipHolder(belong.callerMeethod, model)
 }
 
@@ -178,6 +192,7 @@ func (belong *BelongsToMorphRelation[T]) Item() T {
 // 4. Then find the parents with the matching type and id, get the relation by relationkey, and call its mapper function, to set the value
 func (belong *BelongsToMorphRelation[T]) LoadMany(parents []ISystemFields, relationkey string) {
 
+	belong.loadError = nil
 	var ForeignKeysMap, ModelKeys = belong.getForeignKeyMap(parents)
 
 	// 2. Foreach type, Call it by a get. and get its input
@@ -190,7 +205,9 @@ func (belong *BelongsToMorphRelation[T]) LoadMany(parents []ISystemFields, relat
 			continue
 		}
 
-		models := modelTemplate.WhereInNonGeneric(belong.localKey, foreignKeys).GetNonGeneric()
+		query := modelTemplate.WhereInNonGeneric(belong.localKey, foreignKeys)
+		models := query.GetNonGeneric()
+		belong.loadError = errors.Join(belong.loadError, query.Err())
 
 		//4. Then find the parents with the matching type and id, get the relation by relationkey, and call its mapper function, to set the value
 		for _, model := range models {

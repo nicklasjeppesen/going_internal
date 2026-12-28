@@ -71,6 +71,11 @@ func (belong *HasOneRelation[T]) Item() T {
 	return belong.Holder
 }
 
+// Err is why the last Load or LoadMany failed, or nil.
+func (belong *HasOneRelation[T]) Err() error {
+	return belong.Holder.Err()
+}
+
 func (belong *HasOneRelation[T]) Load() {
 
 	belong.setparent(belong.relationToEntiy) // Setting Foreign key
@@ -100,7 +105,9 @@ func (belong *HasOneRelation[T]) LoadMany(parents []ISystemFields, relationkey s
 		localIds[index] = fmt.Sprint(localId)
 		localHolder[fmt.Sprint(localId)] = parent
 	}
-	var relationships = belong.Holder.WhereIn(belong.foreignKey, localIds).Get()
+	query := belong.Holder.WhereIn(belong.foreignKey, localIds)
+	query = belong.Apply(query)
+	var relationships = query.Get()
 	for _, user := range relationships {
 		var relation_id, _ = user.Value(belong.foreignKey)
 		if relation_id == nil {
@@ -115,10 +122,12 @@ func (belong *HasOneRelation[T]) LoadMany(parents []ISystemFields, relationkey s
 }
 
 func NewHasOne[T IDB[T]](holder T, relationToEntiy IRepository) *HasOneRelation[T] {
-	return &HasOneRelation[T]{
+	hasOne := &HasOneRelation[T]{
 		Holder:          holder,
 		localKey:        "id",
 		relationToEntiy: relationToEntiy,
 		callerMeethod:   CallerMethodName(),
 	}
+	hasOne.newQueryModifiers(hasOne)
+	return hasOne
 }

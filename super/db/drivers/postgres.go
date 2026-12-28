@@ -31,6 +31,7 @@ type PostgresDB struct {
 	offSet           int
 	withOffSet       bool
 	lockClause       string
+	readError        error // why the last Get_ or First_ failed
 	ctx              context.Context
 	connectionString string
 }
@@ -55,7 +56,7 @@ func CreatePostgressDB(ctx context.Context) types.DBCreator {
 }
 
 func (parent *PostgresDB) Clone() types.IDrivers {
-	return &PostgresDB{ctx: parent.ctx}
+	return &PostgresDB{ctx: parent.ctx, connectionString: parent.connectionString}
 }
 
 // Open returns the shared connection pool for the database. Do not Close it.
@@ -66,12 +67,14 @@ func (parent *PostgresDB) Open(connectionString string) *sql.DB {
 // Actions
 
 func (parent *PostgresDB) Get_(_db types.DBTX, columns []string) [][]any {
+	parent.readError = nil
 
 	var query = parent.querySelectMaker(columns)
 
 	rows, err := _db.QueryContext(parent.ctx, query, parent.Params...)
 	if err != nil {
 		log.Printf("Postgres query failed: %v (%s)", err, query)
+		parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		return nil
 	}
 	defer rows.Close()
@@ -87,6 +90,7 @@ func (parent *PostgresDB) Get_(_db types.DBTX, columns []string) [][]any {
 
 		if err := rows.Scan(values[:]...); err != nil {
 			log.Printf("Postgres scan failed: %v (%s)", err, query)
+			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 			return nil
 		}
 		mylist = append(mylist, values)
@@ -95,11 +99,17 @@ func (parent *PostgresDB) Get_(_db types.DBTX, columns []string) [][]any {
 	// Check for error during iteration
 	if err := rows.Err(); err != nil {
 		log.Printf("Postgres rows failed: %v (%s)", err, query)
+		parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		return nil
 	}
 
 	return mylist
 
+}
+
+// ReadError_ is why the last Get_ or First_ failed, or nil.
+func (parent *PostgresDB) ReadError_() error {
+	return parent.readError
 }
 
 func (parent *PostgresDB) Save_(_db types.DBTX, columns []string, values []any, returningValues []string) ([]any, error) {
@@ -138,6 +148,7 @@ func (parent *PostgresDB) Save_(_db types.DBTX, columns []string, values []any, 
 // first
 
 func (parent *PostgresDB) First_(_db types.DBTX, columns []string) []any {
+	parent.readError = nil
 
 	// Run SELECT query
 	var query = parent.querySelectMaker(columns)
@@ -150,21 +161,16 @@ func (parent *PostgresDB) First_(_db types.DBTX, columns []string) []any {
 		values[i] = new(any) // create addressable placeholder
 	}
 
-	err := row.Scan(values[:]...)
-
-	if err != nil {
+	if err := row.Scan(values[:]...); err != nil {
 		// No rows is a normal result (First returns the empty model); only
-		// log real errors.
+		// real errors are logged and kept.
 		if !errors.Is(err, sql.ErrNoRows) {
-			fmt.Println(err)
+			log.Printf("Postgres query failed: %v (%s)", err, query)
+			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		}
 		return nil
 	}
-	// Check for error during iteration
-	if err := row.Err(); err != nil {
-		fmt.Println(err)
-		return nil
-	}
+
 	return values
 }
 
@@ -316,6 +322,16 @@ func (parent *PostgresDB) WhereIn_(column string, values []any) types.IDrivers {
 
 	condition := fmt.Sprintf(" %s %s IN (%s)", parent.whereClause(), column, strings.Join(placeholders, ", "))
 	parent.Conditions = append(parent.Conditions, condition)
+	return parent
+}
+
+func (parent *PostgresDB) WhereNull_(column string) types.IDrivers {
+	parent.Conditions = append(parent.Conditions, fmt.Sprintf(" %s %s IS NULL", parent.whereClause(), column))
+	return parent
+}
+
+func (parent *PostgresDB) WhereNotNull_(column string) types.IDrivers {
+	parent.Conditions = append(parent.Conditions, fmt.Sprintf(" %s %s IS NOT NULL", parent.whereClause(), column))
 	return parent
 }
 

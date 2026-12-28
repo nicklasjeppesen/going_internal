@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -80,6 +81,7 @@ type ParentDB[T IDB[T]] struct {
 	callback  Responsehandler
 	dbconn    DBTX
 	ctx       context.Context
+	readError error // why the last Get or First failed, see Err
 }
 
 type DataResponse[T any] struct {
@@ -264,6 +266,21 @@ func (parent *ParentDB[T]) WhereIn(column string, values []any) T {
 	return *parent.dbChild
 }
 
+// WhereNull matches the rows where column is NULL. Where(column, nil) never
+// matches anything, since nothing equals NULL in SQL.
+//
+//	open, err := Todo{}.DB(ctx).WhereNull("completed_at").Count()
+func (parent *ParentDB[T]) WhereNull(column string) T {
+	parent.creator.Driver.WhereNull_(column)
+	return *parent.dbChild
+}
+
+// WhereNotNull matches the rows where column has a value.
+func (parent *ParentDB[T]) WhereNotNull(column string) T {
+	parent.creator.Driver.WhereNotNull_(column)
+	return *parent.dbChild
+}
+
 func (parent *ParentDB[T]) Limit(limit int) T {
 	parent.creator.Driver.Limit_(limit)
 	return *parent.dbChild
@@ -303,10 +320,9 @@ func (parent *ParentDB[T]) Save() (T, error) {
 
 	var object = (*parent.dbChild)
 	var keys = object.GetKeys()
-	values := make([]any, len(keys))
-	for index, v := range keys {
-		child := *parent.dbChild
-		values[index], _ = child.Value(v)
+	values, err := columnsToWrite(object, keys)
+	if err != nil {
+		return object, fmt.Errorf("insert into %s: %w", object.GetTable(), err)
 	}
 
 	returningValues := object.ReturningValues()
@@ -335,7 +351,7 @@ func (parent *ParentDB[T]) FirstNonGeneric() ISystemFields {
 	return parent.First()
 }
 
-func (parent ParentDB[T]) GetNonGeneric() []IRepository {
+func (parent *ParentDB[T]) GetNonGeneric() []IRepository {
 	var generics = parent.Get()
 	var nonGenerics = []IRepository{}
 	for _, val := range generics {
@@ -346,7 +362,8 @@ func (parent ParentDB[T]) GetNonGeneric() []IRepository {
 
 /*
 *
-* return first record, if exists, or empty struct
+* return first record, if exists, or empty struct. The struct is also empty
+* when the query failed: Err tells the two apart.
  */
 func (parent *ParentDB[T]) First() T {
 	var _db = parent.DbConn()
@@ -358,18 +375,19 @@ func (parent *ParentDB[T]) First() T {
 	var accKeys = append(keys, syskeys...)
 
 	var values = parent.creator.Driver.First_(_db, accKeys)
+	parent.readError = parent.creator.Driver.ReadError_()
 	if values == nil {
 		return *parent.dbChild
 	}
 
-	child.AddDBVal(keys, syskeys, values)
+	parent.readError = child.AddDBVal(keys, syskeys, values)
 	loadedRow(child)
 
 	for _, relation := range parent.with {
-		parent.CheckingRelation(child, relation)
+		parent.readError = errors.Join(parent.readError, parent.CheckingRelation(child, relation))
 	}
 	if len(parent.withCount) != 0 {
-		parent.loadCounts([]ISystemFields{child}, child)
+		parent.readError = errors.Join(parent.readError, parent.loadCounts([]ISystemFields{child}, child))
 	}
 
 	if parent.route != "" {
@@ -385,14 +403,16 @@ type Loader interface {
 	LoadMany(parents []ISystemFields, relationkey string)
 }
 
-func (parent *ParentDB[T]) CheckingRelation(child T, relationkey string) {
+// CheckingRelation loads the relation relationkey of child. It returns the
+// database error when loading failed.
+func (parent *ParentDB[T]) CheckingRelation(child T, relationkey string) error {
 	childValue := reflect.ValueOf(child)
 
 	if companyMethod := childValue.MethodByName(relationkey); companyMethod.IsValid() {
 		// Call Company() via reflection (we may not know the type of child)
 		results := companyMethod.Call(nil)
 		if len(results) == 0 {
-			return
+			return nil
 		}
 
 		// 2. Take the return value as a plain 'any' (interface{})
@@ -402,8 +422,10 @@ func (parent *ParentDB[T]) CheckingRelation(child T, relationkey string) {
 		if loader, ok := rawResult.(Loader); ok {
 			// 4. Call the method directly (lightning fast, no reflection here!)
 			loader.Load()
+			return relations.LoadError(loader)
 		}
 	}
+	return nil
 }
 
 // counter is a relation WithCount can count.
@@ -413,9 +435,10 @@ type counter interface {
 
 // loadCounts counts the WithCount relations of rows, calling the relation
 // methods on owner. A relation that can't be counted panics, like a wiring
-// mistake; a failing count query is logged and leaves the counts at 0, like
-// a failing read.
-func (parent *ParentDB[T]) loadCounts(rows []ISystemFields, owner T) {
+// mistake; a failing count query is logged, leaves the counts at 0 and is
+// returned.
+func (parent *ParentDB[T]) loadCounts(rows []ISystemFields, owner T) error {
+	var countError error
 	for _, name := range parent.withCount {
 		method := reflect.ValueOf(owner).MethodByName(name)
 		if !method.IsValid() || method.Type().NumIn() != 0 || method.Type().NumOut() == 0 {
@@ -427,11 +450,14 @@ func (parent *ParentDB[T]) loadCounts(rows []ISystemFields, owner T) {
 		}
 		if err := relation.CountMany(rows, name); err != nil {
 			log.Printf("db: WithCount(%q): %v", name, err)
+			countError = errors.Join(countError, fmt.Errorf("db: WithCount(%q): %w", name, err))
 		}
 	}
+	return countError
 }
 
-func (parent *ParentDB[T]) CheckingRelationForMany(childs []ISystemFields, relationkey string) {
+// CheckingRelationForMany is CheckingRelation for many rows, with one query.
+func (parent *ParentDB[T]) CheckingRelationForMany(childs []ISystemFields, relationkey string) error {
 	child := *parent.dbChild
 	childValue := reflect.ValueOf(child)
 
@@ -439,7 +465,7 @@ func (parent *ParentDB[T]) CheckingRelationForMany(childs []ISystemFields, relat
 		// Call Company() via reflection (we may not know the type of child)
 		results := companyMethod.Call(nil)
 		if len(results) == 0 {
-			return
+			return nil
 		}
 
 		// 2. Take the return value as a plain 'any' (interface{})
@@ -449,10 +475,36 @@ func (parent *ParentDB[T]) CheckingRelationForMany(childs []ISystemFields, relat
 		if loader, ok := rawResult.(Loader); ok {
 			// 4. Call the method directly (lightning fast, no reflection here!)
 			loader.LoadMany(childs, relationkey)
+			return relations.LoadError(loader)
 		}
 	}
+	return nil
 }
 
+// Err is why the last Get, First or pagination of this query failed, or nil. A
+// failed query looks like one without rows, so ask Err when the difference
+// matters. No rows is not an error. Failing With and WithCount queries are
+// included, and so are values a cast couldn't read (the rows are still
+// returned).
+//
+//	query := Todo{}.DB(ctx).Where("status", "open")
+//	todos := query.Get()
+//	if err := query.Err(); err != nil {
+//		return err
+//	}
+//
+// First returns the model it was called on, so there it can be asked directly:
+//
+//	todo := Todo{}.DB(ctx).Where("id", id).First()
+//	if err := todo.Err(); err != nil {
+//		return err
+//	}
+func (parent *ParentDB[T]) Err() error {
+	return parent.readError
+}
+
+// Get returns the rows the query matches. The list is also empty when the
+// query failed: see Err.
 func (parent *ParentDB[T]) Get() Collection[T] {
 
 	var _db = parent.DbConn()
@@ -463,25 +515,31 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 	var accKeys = append(keys, syskeys...)
 
 	var allvalues = parent.creator.Driver.Get_(_db, accKeys)
+	parent.readError = parent.creator.Driver.ReadError_()
+	var rowErrors []error
 	var mylist = []T{}
 	result := make([]ISystemFields, len(allvalues))
 
 	for i, values := range allvalues {
 
 		var object = (*parent.dbChild).DB(parent.ctx)
-		object.AddDBVal(keys, syskeys, values)
+		if err := object.AddDBVal(keys, syskeys, values); err != nil {
+			rowErrors = append(rowErrors, fmt.Errorf("row with id %v: %w", object.PrimaryKey(), err))
+		}
 		loadedRow(object)
 		result[i] = object
 		mylist = append(mylist, object)
 	}
 
+	parent.readError = errors.Join(append(rowErrors, parent.readError)...)
+
 	if len(result) != 0 && len(parent.with) != 0 {
 		for _, value := range parent.with {
-			parent.CheckingRelationForMany(result, value)
+			parent.readError = errors.Join(parent.readError, parent.CheckingRelationForMany(result, value))
 		}
 	}
 	if len(result) != 0 && len(parent.withCount) != 0 {
-		parent.loadCounts(result, *parent.dbChild)
+		parent.readError = errors.Join(parent.readError, parent.loadCounts(result, *parent.dbChild))
 	}
 
 	if parent.route != "" {
@@ -491,32 +549,50 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 	return mylist
 }
 
+// writeDriver is a driver for writing the model's own row. The query the model
+// was loaded with keeps its conditions, and they must not decide which rows an
+// Update or Delete of the loaded model hits.
+func (parent *ParentDB[T]) writeDriver() IDrivers {
+	driver := parent.creator.Driver.Clone()
+	driver.SetTable((*parent.dbChild).GetTable())
+	return driver
+}
+
+// Update writes all the model's columns to its own row (WHERE id = …), no
+// matter which conditions it was loaded with.
 func (parent *ParentDB[T]) Update() error {
 
 	child := *parent.dbChild
 	var _db = parent.DbConn()
 
 	var customColumns = (*parent.dbChild).GetKeys() // custom columns
-	var values = []any{}                            // custom columns + updated_At
-
-	for _, v := range customColumns {
-		value, _ := child.Value(v)
-		values = append(values, value)
+	values, err := columnsToWrite(child, customColumns)
+	if err != nil {
+		return fmt.Errorf("update %s: %w", child.GetTable(), err)
 	}
 	customColumns = append(customColumns, "updated_at")
 	values = append(values, time.Now())
 	var id = child.PrimaryKey()
-	return parent.creator.Driver.Where_("id", []any{id}).Update_(_db, customColumns, values)
-
+	if err := parent.writeDriver().Where_("id", []any{id}).Update_(_db, customColumns, values); err != nil {
+		return err
+	}
+	writtenRow(child)
+	return nil
 }
 
+// Delete deletes the model's own row, no matter which conditions it was loaded
+// with. On a query that isn't a loaded model (it has no id), it deletes every
+// row the conditions match.
 func (parent *ParentDB[T]) Delete() error {
 
 	child := *parent.dbChild
 	var primaryKey = child.PrimaryKey()
 	var _db = parent.DbConn()
 
-	return parent.creator.Driver.Delete_(_db, primaryKey)
+	if primaryKey == nil {
+		return parent.creator.Driver.Delete_(_db, nil)
+	}
+	return parent.writeDriver().Delete_(_db, primaryKey)
 }
 
 // Transaction runs fn in a transaction and hands it the *sql.Tx; the model's

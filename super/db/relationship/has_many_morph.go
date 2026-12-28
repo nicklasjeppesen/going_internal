@@ -64,6 +64,11 @@ func (belong *HasManyMorphRelation[T]) setparent(relation ISystemFields) {
 	belong.relation = relation
 }
 
+// Err is why the last Load or LoadMany failed, or nil.
+func (belong *HasManyMorphRelation[T]) Err() error {
+	return belong.Holder.Err()
+}
+
 func (belong *HasManyMorphRelation[T]) Load() {
 	belong.setparent(belong.relationToEntiy) // Setting Foreign key
 	foreignName := belong.morph + "_type"

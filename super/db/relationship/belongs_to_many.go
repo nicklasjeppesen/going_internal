@@ -21,6 +21,7 @@ type BelongsToManyRelation[T IDBConnection[T]] struct {
 	wherePivots   []whereCondition // filter on pivot table
 	wherePivotsIn []whereCondition // filters on pivot table
 	orderByPivots []orderCondition // sorting on pivot table
+	pivotError    error            // why reading the pivot table failed
 }
 
 func (belong *BelongsToManyRelation[T]) WherePivot(column string, values ...any) *BelongsToManyRelation[T] {
@@ -29,7 +30,7 @@ func (belong *BelongsToManyRelation[T]) WherePivot(column string, values ...any)
 }
 
 func (belong *BelongsToManyRelation[T]) WherePivotIn(column string, values []any) *BelongsToManyRelation[T] {
-	belong.wherePivotsIn = append(belong.wherePivots, whereCondition{column: column, values: values})
+	belong.wherePivotsIn = append(belong.wherePivotsIn, whereCondition{column: column, values: values})
 	return belong
 }
 
@@ -79,6 +80,11 @@ func (belong *BelongsToManyRelation[T]) Items() collections.Collection[T] {
 		}
 	}
 	return nil
+}
+
+// Err is why the last Load or LoadMany failed, or nil.
+func (belong *BelongsToManyRelation[T]) Err() error {
+	return errors.Join(belong.pivotError, belong.Holder.Err())
 }
 
 func (belong *BelongsToManyRelation[T]) Load() {
@@ -165,7 +171,9 @@ func (belong *BelongsToManyRelation[T]) pivotsResults(ids []any) [][]any {
 			pivotDriver.OrderBy_(o.column)
 		}
 	}
-	return pivotDriver.Get_(belong.Holder.DbConn(), belong.pivotColumns())
+	rows := pivotDriver.Get_(belong.Holder.DbConn(), belong.pivotColumns())
+	belong.pivotError = pivotDriver.ReadError_()
+	return rows
 }
 
 // Get columns for the pivot tables: the two keys and the Pivots columns. A

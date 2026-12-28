@@ -60,6 +60,11 @@ func (belong *HasManyRelation[T]) setparent(relation ISystemFields) {
 	belong.relation = relation
 }
 
+// Err is why the last Load or LoadMany failed, or nil.
+func (belong *HasManyRelation[T]) Err() error {
+	return belong.Holder.Err()
+}
+
 func (belong *HasManyRelation[T]) Load() {
 	belong.setparent(belong.relationToEntiy) // Setting Foreign key
 

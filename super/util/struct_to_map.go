@@ -63,6 +63,9 @@ func GetFieldValue(fieldMeta reflect.StructField, fieldVal reflect.Value, ignore
 	kind := fieldVal.Kind()
 	if kind == reflect.Ptr || kind == reflect.Interface {
 		if fieldVal.IsNil() {
+			if isNullableValue(fieldVal.Type()) {
+				return nil
+			}
 			return ""
 		}
 
@@ -113,8 +116,21 @@ func GetFieldValue(fieldMeta reflect.StructField, fieldVal reflect.Value, ignore
 	}
 }
 
+// isNullableValue is true for a pointer to a plain value or a time, where nil
+// means that there is no value (null in JSON).
+func isNullableValue(fieldType reflect.Type) bool {
+	if fieldType.Kind() != reflect.Ptr {
+		return false
+	}
+	switch fieldType.Elem().Kind() {
+	case reflect.String, reflect.Int, reflect.Int64, reflect.Float64, reflect.Bool:
+		return true
+	}
+	return fieldType.Elem() == reflect.TypeOf(time.Time{})
+}
+
 func handleStruct(fieldMeta reflect.StructField, fieldVal reflect.Value, ignore []string, flatten []string, visited map[uintptr]bool) any {
-	if fieldMeta.Type == reflect.TypeOf(time.Time{}) {
+	if fieldVal.Type() == reflect.TypeOf(time.Time{}) {
 		return fieldVal.Interface()
 	}
 	hidden := fieldMeta.Tag.Get("hidden")

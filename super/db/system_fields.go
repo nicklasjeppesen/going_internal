@@ -29,6 +29,11 @@ type SystemFields struct {
 	Routes    map[string]string        `json:"routes"` // routes the the model
 	dbCreator types.DBCreator          `json:"-"`
 	self      func() types.IRepository `json:"-"`
+
+	// loadedColumns are the columns that were NULL or unreadable when the row
+	// was loaded (see loaded_columns.go). Copies of the model share the map, so
+	// it is replaced and never changed.
+	loadedColumns map[string]loadedColumn
 }
 
 func (dbsys *SystemFields) RelationsToJson() map[string]any {
@@ -99,6 +104,9 @@ func (dbsys *SystemFields) checkValue(key string) (types.ValueHolder, error) {
 
 // look for a a given value first for system, then for Custom defined value
 func (dbsys *SystemFields) Value(key string) (any, error) {
+	if cast, ok := dbsys.Columns[key].(Cast); ok {
+		return cast.ToDatabase()
+	}
 	if val, err := dbsys.checkValue(key); err == nil {
 		return val.Getter(), nil
 	} else {
@@ -120,6 +128,9 @@ func (dbsys *SystemFields) Values() map[string]types.ValueHolder {
 
 // Check if a given value
 func (dbsys *SystemFields) SetValue(key string, value any) error {
+	if cast, ok := dbsys.Columns[key].(Cast); ok {
+		return cast.FromDatabase(value)
+	}
 	if val, err := dbsys.checkValue(key); err == nil {
 		val.Setter(value)
 		return nil
@@ -286,24 +297,40 @@ func (dbsys *SystemFields) SetDBConnection(creator types.DBCreator) {
 	dbsys.dbCreator = creator
 }
 
-// Add Value from a DB select to the model
-func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []any) {
+// Add Value from a DB select to the model. The error names the columns a cast
+// couldn't read; the rest of the row is loaded.
+func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []any) error {
 	if len(values) == 0 {
-		return
+		return nil
 	}
 	// Build the mappers once per row, not once per column.
 	columns := dbsys.DBSetUp().ValueHolder
+	loadedColumns := map[string]loadedColumn{}
+	var readErrors []error
 	for index, key := range keys {
 		var value = *(values[index].(*any))
+		if cast, ok := dbsys.Columns[key].(Cast); ok {
+			err := cast.FromDatabase(value)
+			if err != nil {
+				readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, err))
+			}
+			if err != nil || value == nil {
+				loadedColumns[key] = dbsys.loadedAs(key, err)
+			}
+			continue
+		}
 		if value == nil {
+			loadedColumns[key] = dbsys.loadedAs(key, nil)
 			continue
 		}
 		columns[key].Setter(value)
 	}
+	dbsys.loadedColumns = loadedColumns
 	system := dbsys.SystemMapper().ValueHolder
 	for index, key := range syskeys {
 		system[key].Setter(*(values[len(keys)+index].(*any)))
 	}
+	return errors.Join(readErrors...)
 }
 
 // Creating the DBMapper for setting and getting columns value
@@ -321,6 +348,9 @@ func f(ptr any) types.ValueHolder {
 	return types.ValueHolder{
 		Getter: func() any {
 			switch p := ptr.(type) {
+			case Cast:
+				value, _ := p.ToDatabase()
+				return value
 			case *string:
 				return *p
 			case *int64:
@@ -331,13 +361,20 @@ func f(ptr any) types.ValueHolder {
 				return *p
 			case float64:
 				return p
+			case *bool:
+				return *p
+			case *time.Time:
+				return *p
 			default:
-				fmt.Println("could not find Getter type " + fmt.Sprintf("%v", p))
 				return p
 			}
 		},
 		Setter: func(val any) {
 			switch p := ptr.(type) {
+			case Cast:
+				if err := p.FromDatabase(val); err != nil {
+					panic(fmt.Sprintf("db: %v", err))
+				}
 			case *string:
 				*p = val.(string)
 			case *int64:
@@ -346,9 +383,22 @@ func f(ptr any) types.ValueHolder {
 				panic("use int64 instead of int for DB fields, to avoid overflow")
 			case *float64:
 				*p = val.(float64)
+			case *bool:
+				converted, err := toBool(val)
+				if err != nil {
+					panic(fmt.Sprintf("db: %v", err))
+				}
+				*p = converted
+			case *time.Time:
+				converted, err := toTime(val)
+				if err != nil {
+					panic(fmt.Sprintf("db: %v", err))
+				}
+				*p = converted
 			default:
-				fmt.Println("Kunne ikke finde setter type")
-				return
+				// Skipping the value would lose it: the next Update would
+				// overwrite the column with the property's zero value.
+				panic(fmt.Sprintf("db: a column can't be read into a %T, use string, int64, float64, bool or time.Time, or a cast such as JSON or Nullable", ptr))
 			}
 		},
 	}

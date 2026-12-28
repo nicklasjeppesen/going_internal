@@ -9,6 +9,11 @@ type whereCondition struct {
 	values []any
 }
 
+type nullCondition struct {
+	column string
+	isNull bool
+}
+
 type orderCondition struct {
 	column string
 	desc   bool
@@ -20,6 +25,7 @@ type QueryModifiers[T IDB[T], R any] struct {
 	self     R
 	wheres   []whereCondition
 	wheresIn []whereCondition
+	nulls    []nullCondition
 	orderBys []orderCondition
 }
 
@@ -34,6 +40,18 @@ func (q *QueryModifiers[T, R]) Where(column string, values ...any) R {
 
 func (q *QueryModifiers[T, R]) WhereIn(column string, values []any) R {
 	q.wheresIn = append(q.wheresIn, whereCondition{column: column, values: values})
+	return q.self
+}
+
+// WhereNull keeps the related rows where column is NULL.
+func (q *QueryModifiers[T, R]) WhereNull(column string) R {
+	q.nulls = append(q.nulls, nullCondition{column: column, isNull: true})
+	return q.self
+}
+
+// WhereNotNull keeps the related rows where column has a value.
+func (q *QueryModifiers[T, R]) WhereNotNull(column string) R {
+	q.nulls = append(q.nulls, nullCondition{column: column, isNull: false})
 	return q.self
 }
 
@@ -56,6 +74,14 @@ func (q *QueryModifiers[T, R]) Apply(query T) T {
 
 	for _, w := range q.wheresIn {
 		query = query.WhereIn(w.column, w.values)
+	}
+
+	for _, condition := range q.nulls {
+		if condition.isNull {
+			query = query.WhereNull(condition.column)
+		} else {
+			query = query.WhereNotNull(condition.column)
+		}
 	}
 
 	for _, o := range q.orderBys {

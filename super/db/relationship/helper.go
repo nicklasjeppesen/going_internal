@@ -17,11 +17,23 @@ type Loader interface {
 }
 
 // LoadSingle resolves the relation method with the given name on a single
-// parent and eager-loads it via Load().
-func LoadSingle(child any, relationkey string) {
-	if loader := relationLoader(child, relationkey); loader != nil {
-		loader.Load()
+// parent and eager-loads it via Load(). It returns the database error when
+// loading failed.
+func LoadSingle(child any, relationkey string) error {
+	loader := relationLoader(child, relationkey)
+	if loader == nil {
+		return nil
 	}
+	loader.Load()
+	return LoadError(loader)
+}
+
+// LoadError is why the last Load or LoadMany of a relation failed, or nil.
+func LoadError(loader Loader) error {
+	if relation, ok := loader.(interface{ Err() error }); ok {
+		return relation.Err()
+	}
+	return nil
 }
 
 func relationLoader(child any, relationkey string) Loader {

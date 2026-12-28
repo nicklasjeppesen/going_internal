@@ -28,6 +28,8 @@ type IDB[T IRepository] interface {
 type IParent[T IRepository] interface {
 	Where(string, ...any) T
 	WhereIn(string, []any) T
+	WhereNull(string) T
+	WhereNotNull(string) T
 	WhereMorph(string, ...any) T
 	First() T
 	With(...string) T
@@ -56,6 +58,9 @@ type IRepository interface {
 	GetNonGeneric() []IRepository
 	WhereInNonGeneric(column string, value []any) IRepository
 	SaveNonGenerics() (IRepository, error)
+
+	// Err is why the last Get or First failed, or nil.
+	Err() error
 }
 
 /*
@@ -92,7 +97,8 @@ type ISystemFields interface {
 	GetName() string
 
 	//Add value a list of value to the mode, with the syskeys followed by generalKeys
-	AddDBVal(keys []string, syskeys []string, values []any)
+	// The error names the columns that couldn't be read
+	AddDBVal(keys []string, syskeys []string, values []any) error
 
 	PrimaryKey() any
 
