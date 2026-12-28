@@ -4,7 +4,7 @@ package middleware
 import (
 	"fmt"
 	"html/template"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"runtime"
@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	constants "github.com/nicklasjeppesen/going_internal/super/constants"
+	"github.com/nicklasjeppesen/going_internal/super/logging"
 	"github.com/nicklasjeppesen/going_internal/super/util"
 )
 
@@ -43,7 +44,7 @@ type ErrorPageData struct {
 func PanicRecovery(next http.Handler) http.Handler {
 	tmpl, err := template.New("error").ParseFiles("internal/resources/templates/errors/500.html")
 	if err != nil {
-		log.Printf("WARNING: Could not load 500 template: %v", err)
+		slog.Warn("could not load the 500 template", "error", err)
 		tmpl = nil
 	}
 
@@ -52,7 +53,7 @@ func PanicRecovery(next http.Handler) http.Handler {
 			if rec := recover(); rec != nil {
 				// Collect raw stack
 				rawStack := debug.Stack()
-				log.Printf("PANIC RECOVERED: %v\nStack Trace:\n%s", rec, rawStack)
+				logging.Panic("request panicked", rec, rawStack, "method", r.Method, "path", r.URL.Path)
 
 				frames := parseStackTrace()
 				errorData := ErrorPageData{
@@ -70,7 +71,7 @@ func PanicRecovery(next http.Handler) http.Handler {
 
 				if tmpl != nil && debugMode {
 					if renderErr := tmpl.ExecuteTemplate(w, "500.html", errorData); renderErr != nil {
-						log.Printf("Failed to render error template: %v", renderErr)
+						slog.Error("failed to render the error template", "error", renderErr)
 						http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 					}
 					return

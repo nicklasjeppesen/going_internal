@@ -27,8 +27,16 @@ type Job struct {
 	// Runner is the function executed for each scheduled run.
 	Runner func(Job)
 
-	// Interval controls how often the job is triggered.
+	// Interval controls how often the job is triggered. Use it or At.
 	Interval time.Duration
+
+	// At runs the job at fixed times instead, such as every night:
+	//
+	//	At: jobs.Daily("03:00"),
+	//
+	// A time that passes while the app isn't running is skipped. With several
+	// instances of the app, each of them runs the job.
+	At Schedule
 
 	// TerminateAfter defines a per-execution timeout.
 	// If zero, the job only observes the scheduler's cancellation context.

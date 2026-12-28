@@ -30,10 +30,9 @@ type SystemFields struct {
 	dbCreator types.DBCreator          `json:"-"`
 	self      func() types.IRepository `json:"-"`
 
-	// loadedColumns are the columns that were NULL or unreadable when the row
-	// was loaded (see loaded_columns.go). Copies of the model share the map, so
-	// it is replaced and never changed.
-	loadedColumns map[string]loadedColumn
+	// storedRow is what the row is known to hold, or nil when the model wasn't
+	// loaded or saved (see loaded_columns.go).
+	storedRow *storedRow
 }
 
 func (dbsys *SystemFields) RelationsToJson() map[string]any {
@@ -305,34 +304,27 @@ func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []an
 	}
 	// Build the mappers once per row, not once per column.
 	columns := dbsys.DBSetUp().ValueHolder
-	loadedColumns := map[string]loadedColumn{}
+	storedColumns := make(map[string]storedColumn, len(keys))
 	var readErrors []error
 	for index, key := range keys {
 		var value = *(values[index].(*any))
-		if _, ok := dbsys.Columns[key].(indexField); ok {
-			continue // only written, see BlindIndex
-		}
+		var readError error
 		if cast, ok := dbsys.mapping(key).(Cast); ok {
-			err := cast.FromDatabase(value)
-			if err != nil {
-				readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, err))
+			if readError = cast.FromDatabase(value); readError != nil {
+				readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, readError))
 			}
-			if err != nil || value == nil {
-				loadedColumns[key] = dbsys.loadedAs(key, err)
-			}
-			continue
+		} else if value != nil {
+			columns[key].Setter(value)
 		}
-		if value == nil {
-			loadedColumns[key] = dbsys.loadedAs(key, nil)
-			continue
+		if stored, ok := dbsys.storedAs(key, value, readError); ok {
+			storedColumns[key] = stored
 		}
-		columns[key].Setter(value)
 	}
-	dbsys.loadedColumns = loadedColumns
 	system := dbsys.SystemMapper().ValueHolder
 	for index, key := range syskeys {
 		system[key].Setter(*(values[len(keys)+index].(*any)))
 	}
+	dbsys.storedRow = &storedRow{id: dbsys.PrimaryKey(), columns: storedColumns}
 	return errors.Join(readErrors...)
 }
 

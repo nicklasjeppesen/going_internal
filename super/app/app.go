@@ -9,6 +9,7 @@ import (
 	"embed"
 	"fmt"
 	"log"
+	"log/slog"
 
 	"github.com/go-playground/validator/v10"
 	Scheduler "github.com/nicklasjeppesen/going_internal/super/jobs"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nicklasjeppesen/going_internal/super/logging"
 	middleware "github.com/nicklasjeppesen/going_internal/super/middleware"
 	"github.com/nicklasjeppesen/going_internal/super/request"
 	"github.com/nicklasjeppesen/going_internal/super/util"
@@ -51,6 +53,9 @@ func NewApp() *App {
 	app.Router = http.NewServeMux()
 	app.Scheduler = Scheduler.New()
 	app.LoadEnv()
+	if err := logging.Setup(); err != nil {
+		slog.Error("the log settings are not used", "error", err)
+	}
 	app.UseTLS = true // Set to true to enable TLS, false for HTTP
 	return app
 }

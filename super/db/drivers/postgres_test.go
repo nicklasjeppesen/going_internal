@@ -3,6 +3,7 @@ package drivers
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"slices"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ type argumentRecorder struct {
 
 func (recorder *argumentRecorder) ExecContext(_ context.Context, _ string, arguments ...any) (sql.Result, error) {
 	recorder.arguments = arguments
-	return nil, nil
+	return driver.RowsAffected(1), nil
 }
 
 func TestPostgresSendsTimesInUTC(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"reflect"
 	"time"
 
@@ -118,7 +118,7 @@ func (r *Relay) deliverPending(ctx context.Context, inline bool) error {
 			go func() {
 				defer r.background.Done()
 				if err := r.deliver(context.WithoutCancel(ctx), d); err != nil {
-					log.Printf("outbox: %v", err)
+					slog.Error("outbox: delivery failed", "error", err)
 				}
 			}()
 			continue
@@ -247,7 +247,7 @@ func claim(ctx context.Context, table string, id int64) bool {
 func failed(ctx context.Context, table string, id int64, err error) {
 	if _, dbErr := db.Pool().ExecContext(ctx, db.Rebind(`UPDATE `+table+` SET claimed_at = '', attempts = attempts + 1,
 		last_error = ?, updated_at = ? WHERE id = ?`), err.Error(), stamp(time.Now()), id); dbErr != nil {
-		log.Printf("outbox: record the failure of %s %d: %v", table, id, dbErr)
+		slog.Error("outbox: could not record a failure", "table", table, "id", id, "error", dbErr)
 	}
 }
 

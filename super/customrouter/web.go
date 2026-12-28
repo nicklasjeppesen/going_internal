@@ -4,7 +4,7 @@
 package customrouter
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"sync"
@@ -371,7 +371,7 @@ func (router *Route) AddMiddleware(middlewares ...middlewarestdlib.Middleware) *
 func (myrouter *MyRouter) GetURL(name string, parameters ...any) string {
 	u, err := route.URL(name, parameters...)
 	if err != nil {
-		log.Printf("customrouter: GetURL: %v", err)
+		slog.Error("customrouter: GetURL", "error", err)
 		return ""
 	}
 	return u
@@ -431,7 +431,7 @@ func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
 		case "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "QUERY":
 			r.HandleFunc(route.httpType+" "+route.path, chain(chain(handler, middlewares), RouterMiddleware))
 		default:
-			log.Printf("Unsupported HTTP method: %s\n", route.httpType)
+			slog.Error("unsupported HTTP method", "method", route.httpType, "path", route.path)
 		}
 
 		saveNamedRoutes(route)

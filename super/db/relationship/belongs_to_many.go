@@ -13,7 +13,6 @@ type BelongsToManyRelation[T IDBConnection[T]] struct {
 	localKey      string // Local key in foreign table
 	foreignKey    string // ForeignKey, e.g. table user has company_id, then company_id is the foreignKey
 	pivotsColumns []string
-	primaryId     any
 	relation      IRepository
 	callerMethod  string
 
@@ -151,7 +150,7 @@ func (belong *BelongsToManyRelation[T]) getPivotMap(relationHolderIds []any) []m
 // execute SQL to get pivots values from pivot table
 func (belong *BelongsToManyRelation[T]) pivotsResults(ids []any) [][]any {
 
-	pivotDriver := belong.Holder.DB(belong.Holder.GetCtx()).GetDriver()
+	pivotDriver := belong.Holder.GetDriver().Clone()
 	pivotDriver.SetTable(belong.pivotTable)
 
 	pivotDriver.WhereIn_(belong.localKey, ids)
@@ -266,7 +265,7 @@ func (belong *BelongsToManyRelation[T]) Attach(args ...any) error {
 //
 // Attach a relation to many
 func (belong *BelongsToManyRelation[T]) attach(input map[any]map[string]any) error {
-	pivotDriver := belong.Holder.DB(belong.Holder.GetCtx()).GetDriver()
+	pivotDriver := belong.Holder.GetDriver().Clone()
 	pivotDriver.SetTable(belong.pivotTable)
 
 	for foreignId, pivotMap := range input {
@@ -293,7 +292,7 @@ func (belong *BelongsToManyRelation[T]) attach(input map[any]map[string]any) err
 //	todo.Assignees().Detach(3, 7) // DELETE … WHERE todo_id = ? AND user_id IN (3, 7)
 //	todo.Assignees().Detach()     // DELETE … WHERE todo_id = ?
 func (belong *BelongsToManyRelation[T]) Detach(ids ...any) error {
-	pivotDriver := belong.Holder.DB(belong.Holder.GetCtx()).GetDriver()
+	pivotDriver := belong.Holder.GetDriver().Clone()
 	pivotDriver.SetTable(belong.pivotTable)
 
 	pivotDriver.Where_(belong.localKey, []any{belong.relation.PrimaryKey()})
@@ -303,7 +302,8 @@ func (belong *BelongsToManyRelation[T]) Detach(ids ...any) error {
 	return pivotDriver.Delete_(belong.Holder.DbConn(), nil)
 }
 
-// Updating exisiting pivot values.
+// Updating exisiting pivot values. When there is no such pivot row,
+// errors.Is(err, sql.ErrNoRows) is true.
 //   - ex.
 //   - user.DB().Where("id", 1).First().Chat().UpdateExistingPivot(map[any]map[string]any{
 //     1: map[string]any{"tt": "New value"}}) //Attach(1)
@@ -316,11 +316,11 @@ func (belong *BelongsToManyRelation[T]) Detach(ids ...any) error {
 func (belong *BelongsToManyRelation[T]) UpdateExistingPivot(input map[any]map[string]any) error {
 
 	for foreignId, pivotMap := range input {
-		pivotDriver := belong.Holder.DB(belong.Holder.GetCtx()).GetDriver()
+		pivotDriver := belong.Holder.GetDriver().Clone()
 		pivotDriver.SetTable(belong.pivotTable)
 
 		pivotDriver.
-			Where_(belong.localKey, []any{belong.primaryId}).
+			Where_(belong.localKey, []any{belong.relation.PrimaryKey()}).
 			Where_(belong.foreignKey, []any{foreignId})
 
 		var systemColumns = []string{}
@@ -342,7 +342,6 @@ func NewBelongsToMany[T IDBConnection[T]](current T, relationToEntiy IRepository
 
 	var relation = BelongsToManyRelation[T]{
 		Holder:       current,
-		primaryId:    current.PrimaryKey(),
 		relation:     relationToEntiy,
 		callerMethod: CallerMethodName(),
 	}

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
-	"log"
+	"log/slog"
 
 	"net/http"
 	"os"
@@ -83,7 +83,7 @@ func getPageObject(pageProps map[string]any) map[string]any {
 	pageTemplateAssets := NewPageTemplateAssets()
 	pageJson, err := json.Marshal(pageProps)
 	if err != nil {
-		log.Println("Failed to encode page object to JSON", err)
+		slog.Error("failed to encode page object to JSON", "error", err)
 	}
 	var data = map[string]any{
 		"pageObject":    template.HTMLAttr(string(pageJson)),

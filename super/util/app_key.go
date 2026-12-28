@@ -3,7 +3,7 @@ package util
 import (
 	"crypto/rand"
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -27,7 +27,7 @@ func CheckAppKey() error {
 
 // temporaryAppKey is the key of a process without an APP_KEY.
 var temporaryAppKey = sync.OnceValue(func() string {
-	log.Print("WARNING: APP_KEY is not set. Using a random key, so logins and sessions stop working when the app restarts")
+	slog.Warn("APP_KEY is not set. Using a random key, so logins and sessions stop working when the app restarts")
 	return rand.Text()
 })
 

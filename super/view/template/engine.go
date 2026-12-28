@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
-	"log"
+	"log/slog"
 	"maps"
 	"path/filepath"
 	"strings"
@@ -58,14 +58,14 @@ func (e *Engine) loadTemplates() {
 					// stopping here would hide every template after it.
 					parseErr := fmt.Errorf("template %s: %w", path, err)
 					e.parseErrors = append(e.parseErrors, parseErr)
-					log.Printf("Template parse error: %v", parseErr)
+					slog.Error("template parse error", "error", parseErr)
 				}
 			}
 			return nil
 		})
 	if walkErr != nil {
 		e.parseErrors = append(e.parseErrors, walkErr)
-		log.Printf("Template load error: %v", walkErr)
+		slog.Error("template load error", "error", walkErr)
 	}
 
 	e.templates.Option("missingkey=error")

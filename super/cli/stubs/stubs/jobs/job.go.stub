@@ -10,7 +10,7 @@ import (
 func {{.Model}}Job() Job {
 	return jobs.Job{
 		Title:          "CleanJob",
-		Interval:       5 * time.Second,
+		Interval:       5 * time.Second, // Or at a fixed time: At: jobs.Daily("03:00")
 		Runner:         runner,
 		TerminateAfter: 10 * time.Second, // Optional
 	}

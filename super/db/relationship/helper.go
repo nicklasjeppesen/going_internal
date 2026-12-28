@@ -2,6 +2,7 @@ package relationship
 
 import (
 	"fmt"
+	"log/slog"
 	"reflect"
 	"runtime"
 	"strings"
@@ -17,14 +18,25 @@ type Loader interface {
 }
 
 // LoadSingle resolves the relation method with the given name on a single
-// parent and eager-loads it via Load(). It returns the database error when
-// loading failed.
+// parent and eager-loads it via Load(). It returns why that failed: there is no
+// such relation, or the database error.
 func LoadSingle(child any, relationkey string) error {
-	loader := relationLoader(child, relationkey)
-	if loader == nil {
-		return nil
+	loader, err := relationLoader(child, relationkey)
+	if err != nil {
+		return err
 	}
 	loader.Load()
+	return LoadError(loader)
+}
+
+// LoadMany is LoadSingle for many parents, with one query. The relation method
+// is called on owner.
+func LoadMany(owner any, parents []ISystemFields, relationkey string) error {
+	loader, err := relationLoader(owner, relationkey)
+	if err != nil {
+		return err
+	}
+	loader.LoadMany(parents, relationkey)
 	return LoadError(loader)
 }
 
@@ -36,24 +48,18 @@ func LoadError(loader Loader) error {
 	return nil
 }
 
-func relationLoader(child any, relationkey string) Loader {
-	v := reflect.ValueOf(child)
-	if !v.IsValid() {
-		return nil
+// relationLoader calls the relation method relationkey on child. A name that
+// isn't a relation is an error: the relation would otherwise just look empty.
+func relationLoader(child any, relationkey string) (Loader, error) {
+	method := reflect.ValueOf(child).MethodByName(relationkey)
+	if method.IsValid() && method.Type().NumIn() == 0 && method.Type().NumOut() > 0 {
+		if loader, ok := method.Call(nil)[0].Interface().(Loader); ok {
+			return loader, nil
+		}
 	}
-	method := v.MethodByName(relationkey)
-	if !method.IsValid() {
-		return nil
-	}
-	results := method.Call(nil)
-	if len(results) == 0 {
-		return nil
-	}
-	loader, ok := results[0].Interface().(Loader)
-	if !ok {
-		return nil
-	}
-	return loader
+	err := fmt.Errorf("db: With(%q): %T has no relation method %s()", relationkey, child, relationkey)
+	slog.Error("relation not loaded", "error", err)
+	return nil, err
 }
 
 // parentKey returns the parent's value for localKey (normally "id"), which a

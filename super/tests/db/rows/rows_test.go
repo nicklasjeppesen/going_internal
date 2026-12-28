@@ -3,6 +3,7 @@ package rows
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"slices"
 	"strings"
 	"testing"
@@ -96,7 +97,7 @@ type recorder struct {
 
 func (recorder *recorder) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
 	recorder.queries = append(recorder.queries, query)
-	return nil, nil
+	return driver.RowsAffected(1), nil
 }
 
 // The Postgres driver has its own SQL; only the statements are checked.

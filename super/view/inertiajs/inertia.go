@@ -3,7 +3,7 @@ package inertiajs
 import (
 	"encoding/json"
 	"html/template"
-	"log"
+	"log/slog"
 	"net/http"
 )
 
@@ -56,14 +56,14 @@ func (inertia Inertia) View(page string, props ...viewparam) func(http.ResponseW
 		tmpl, err := template.ParseFiles(getRootFilePath())
 		if err != nil {
 			http.Error(w, "Unable to load template", http.StatusInternalServerError)
-			log.Println("Template error:", err)
+			slog.Error("template error", "error", err)
 			return
 		}
 
 		err = tmpl.Execute(w, pageObject)
 		if err != nil {
 			http.Error(w, "Unable to render template", http.StatusInternalServerError)
-			log.Println("Execute error:", err)
+			slog.Error("template execute error", "error", err)
 		}
 	}
 }

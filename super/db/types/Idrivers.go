@@ -11,11 +11,14 @@ type IDrivers interface {
 	// Non terminnate function
 	Open(connectionString string) *sql.DB
 	Where_(column string, value []any) IDrivers
-	Or_(column string, value any) IDrivers
+	Or_(column string, value any) IDrivers // an alternative to the condition right before it
 	WhereIn_(column string, values []any) IDrivers
 	WhereNull_(column string) IDrivers
 	WhereNotNull_(column string) IDrivers
+	BeginGroup_()      // the conditions until EndGroup_ go in parentheses
+	EndGroup_(or bool) // or: as an alternative to the condition before the group
 	SetTable(table string)
+	SetScope_(condition string) // SQL that is added to the query's conditions, "" for none
 	OrderBy_(column string)
 	OrderByDesc_(column string)
 	Limit_(max int)
@@ -32,9 +35,9 @@ type IDrivers interface {
 	// fatal, so one failing query only fails its own request.
 	Get_(_db DBTX, columns []string) [][]any
 	Save_(_db DBTX, columns []string, values []any, returningValues []string) ([]any, error)
-	First_(_db DBTX, columns []string) []any // returning columns
-	ReadError_() error                       // why the last Get_ or First_ failed, or nil (no rows is not an error)
-	Update_(_db DBTX, columns []string, values []any) error
+	First_(_db DBTX, columns []string) []any                // returning columns
+	ReadError_() error                                      // why the last Get_ or First_ failed, or nil (no rows is not an error)
+	Update_(_db DBTX, columns []string, values []any) error // wraps sql.ErrNoRows when no row matches
 	Delete_(_db DBTX, id any) error
 
 	// Counting with the query's conditions (ordering, limit and locks are

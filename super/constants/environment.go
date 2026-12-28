@@ -16,7 +16,11 @@ const DB_USER = "DB_USER"
 const DB_PASS = "DB_PASS"
 const DB_DATABASE = "DB_DATABASE"
 const DB_ENCRYPTION_KEYS = "DB_ENCRYPTION_KEYS"
+const DB_SLOW_QUERY_MS = "DB_SLOW_QUERY_MS" // log queries that take this long; 500 when it is empty, 0 for never
 const DB_MIGRATION_DEFAULT_FILE_PATH = "./internal/database/migrations/scripts/"
+
+const LOG_FORMAT = "LOG_FORMAT" // json or text; like the log package when it is empty
+const LOG_LEVEL = "LOG_LEVEL"   // debug, info, warn or error; info when it is empty
 
 // Sessions keys
 const Session_info = "session_info"

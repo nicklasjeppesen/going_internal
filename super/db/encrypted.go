@@ -3,7 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 )
 
@@ -145,11 +145,13 @@ func (dbsys *SystemFields) indexToWrite(column string, index indexField) (any, e
 	if !ok {
 		return nil, errors.New("BlindIndex needs an Encrypted column for the same property")
 	}
-	if loaded, unchanged := dbsys.unchangedColumn(encrypted); unchanged {
-		if loaded.readError != nil {
-			return nil, fmt.Errorf("column %s couldn't be read: %w", encrypted, loaded.readError)
+	if stored, unchanged := dbsys.unchangedColumn(encrypted); unchanged {
+		if stored.readError != nil {
+			return nil, fmt.Errorf("column %s couldn't be read: %w", encrypted, stored.readError)
 		}
-		return nil, nil
+		if stored.isNull {
+			return nil, nil
+		}
 	}
 	return dbsys.Value(column)
 }
@@ -244,6 +246,6 @@ func (parent *ParentDB[T]) canSearch(column string) bool {
 func (parent *ParentDB[T]) rejectQuery(err error) {
 	if parent.queryError == nil {
 		parent.queryError = err
-		log.Print(err)
+		slog.Error("query rejected", "error", err)
 	}
 }

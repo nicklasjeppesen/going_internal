@@ -2,7 +2,7 @@ package socket
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -105,7 +105,7 @@ func (m *Manager) serveWS(w http.ResponseWriter, r *http.Request, hub IBaseHub) 
 	// Begin by upgrading the HTTP request
 	conn, err := websocketUpgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Println(err)
+		slog.Warn("websocket: upgrading the connection", "error", err)
 		return
 	}
 

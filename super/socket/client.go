@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -119,7 +119,7 @@ var (
 
 func (client *Client) SendEvent(event Event) {
 	if err := client.trySend(event); err == errEgressFull {
-		log.Printf("client %s egress channel full, dropping message", client.GetId())
+		slog.Warn("websocket client can't keep up, dropping the message", "client", client.GetId())
 		client.closeConnection()
 	}
 }
@@ -175,7 +175,7 @@ func (c *Client) readMessages() {
 	// Configure Wait time for Pong response, use Current time + pongWait
 	// This has to be done here to set the first initial timer.
 	if err := c.connection.SetReadDeadline(time.Now().Add(pongWait)); err != nil {
-		log.Println(err)
+		slog.Error("websocket: setting the read deadline", "error", err)
 		return
 	}
 	// Configure how to handle Pong responses
@@ -191,7 +191,7 @@ func (c *Client) readMessages() {
 			// If Connection is closed, we will Recieve an error here
 			// We only want to log Strange errors, but simple Disconnection
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("error reading message: %v", err)
+				slog.Warn("websocket: reading a message", "error", err)
 			}
 			break // Break the loop to close conn & Cleanup
 		}
@@ -199,7 +199,7 @@ func (c *Client) readMessages() {
 		// Marshal incoming data into a Event struct
 		var request Event
 		if err := json.Unmarshal(payload, &request); err != nil {
-			log.Printf("error unmarshalling message: %v", err)
+			slog.Warn("websocket: the message isn't an event", "error", err)
 			continue
 		}
 
@@ -228,7 +228,7 @@ func (c *Client) writeMessages() {
 				// Manager has closed this connection channel, so communicate that to frontend
 				if err := c.connection.WriteMessage(websocket.CloseMessage, nil); err != nil {
 					// Log that the connection is closed and the reason
-					log.Println("connection closed: ", err)
+					slog.Info("websocket: connection closed", "error", err)
 				}
 				// Return to close the goroutine
 				return
@@ -236,19 +236,19 @@ func (c *Client) writeMessages() {
 
 			data, err := json.Marshal(message)
 			if err != nil {
-				log.Println(err)
+				slog.Error("websocket: sending a message", "error", err)
 				continue // closes the connection, should we really
 			}
 			// Write a Regular text message to the connection
 			if err := c.connection.WriteMessage(websocket.TextMessage, data); err != nil {
-				log.Println(err)
+				slog.Error("websocket: sending a message", "error", err)
 				return
 			}
 
 		case <-ticker.C:
 			// Send the Ping
 			if err := c.connection.WriteMessage(websocket.PingMessage, []byte{}); err != nil {
-				log.Println("writemsg: ", err)
+				slog.Warn("websocket: sending a ping", "error", err)
 				return
 			}
 		}

@@ -5,13 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/url"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nicklasjeppesen/going_internal/super/constants"
 	types "github.com/nicklasjeppesen/going_internal/super/db/types"
+	"github.com/nicklasjeppesen/going_internal/super/logging"
 	"github.com/nicklasjeppesen/going_internal/super/util"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -20,38 +21,32 @@ import (
 // SQLite3 driver see for help - https://www.sqlitetutorial.net/sqlite-go/
 
 type SQLite struct {
-	Conditions    []string
-	Params        []any
-	IsWhere       bool
-	table         string
-	withLimit     bool
-	limit         int
-	shouldOrderBy bool     // Determine if the records shall be order by a column
-	orderBy       []string // What column shall be order
-	offSet        int
-	withOffSet    bool
-	lockClause    string
-	readError     error // why the last Get_ or First_ failed
-	ctx           context.Context
+	statement
+	readError error // why the last Get_ or First_ failed
+	ctx       context.Context
+}
+
+func newSQLite(ctx context.Context) *SQLite {
+	return &SQLite{ctx: ctx, statement: statement{placeholder: "?", offSetNeedsLimit: true}}
 }
 
 func CreateSQLite(ctx context.Context) types.DBCreator {
 	var dbpath = util.GetEnv(constants.DB_PATH, "")
 	return types.DBCreator{
-		Driver:           &SQLite{ctx: ctx},
+		Driver:           newSQLite(ctx),
 		ConnectionString: dbpath,
 	}
 }
 
 func CreateSQLiteCustom(ctx context.Context, dbpath string) types.DBCreator {
 	return types.DBCreator{
-		Driver:           &SQLite{ctx: ctx},
+		Driver:           newSQLite(ctx),
 		ConnectionString: dbpath,
 	}
 }
 
 func (parent *SQLite) Clone() types.IDrivers {
-	return &SQLite{ctx: parent.ctx}
+	return newSQLite(parent.ctx)
 }
 
 // Open returns the shared connection pool for the database. Do not Close it.
@@ -108,13 +103,17 @@ func sqliteDSN(connectionString string) string {
 // Actions
 
 func (parent *SQLite) Get_(_db types.DBTX, columns []string) [][]any {
-	parent.readError = nil
+	parent.readError = parent.statementError
+	if parent.statementError != nil {
+		return nil
+	}
 
-	var query = parent.querySelectMaker(columns)
+	var query = parent.selectSQL(columns)
+	defer logging.Query(parent.ctx, time.Now(), query)
 
 	rows, err := _db.QueryContext(parent.ctx, query, parent.Params...)
 	if err != nil {
-		log.Printf("SQLite query failed: %v (%s)", err, query)
+		slog.ErrorContext(parent.ctx, "query failed", "error", err, "sql", query)
 		parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		return nil
 	}
@@ -130,7 +129,7 @@ func (parent *SQLite) Get_(_db types.DBTX, columns []string) [][]any {
 		}
 
 		if err := rows.Scan(values[:]...); err != nil {
-			log.Printf("SQLite scan failed: %v (%s)", err, query)
+			slog.ErrorContext(parent.ctx, "reading a row failed", "error", err, "sql", query)
 			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 			return nil
 		}
@@ -139,7 +138,7 @@ func (parent *SQLite) Get_(_db types.DBTX, columns []string) [][]any {
 
 	// Check for error during iteration
 	if err := rows.Err(); err != nil {
-		log.Printf("SQLite rows failed: %v (%s)", err, query)
+		slog.ErrorContext(parent.ctx, "reading rows failed", "error", err, "sql", query)
 		parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		return nil
 	}
@@ -154,6 +153,9 @@ func (parent *SQLite) ReadError_() error {
 }
 
 func (parent *SQLite) Save_(_db types.DBTX, columns []string, values []any, returningValues []string) ([]any, error) {
+	if err := parent.checkColumns(columns); err != nil {
+		return nil, err
+	}
 
 	var placeholders = make([]string, len(values))
 	for i := range values {
@@ -168,6 +170,7 @@ func (parent *SQLite) Save_(_db types.DBTX, columns []string, values []any, retu
 		returning,
 	)
 
+	defer logging.Query(parent.ctx, time.Now(), query)
 	if len(returningValues) == 0 {
 		// Without RETURNING, use Exec instead of QueryRow
 		if _, err := _db.ExecContext(parent.ctx, query, values...); err != nil {
@@ -199,11 +202,14 @@ func returning(returningValues []string) string {
 // first
 
 func (parent *SQLite) First_(_db types.DBTX, columns []string) []any {
-	parent.readError = nil
+	parent.readError = parent.statementError
+	if parent.statementError != nil {
+		return nil
+	}
 
 	// Run SELECT query
-	var query = parent.querySelectMaker(columns)
-	query += " LIMIT 1"
+	var query = parent.firstSQL(columns)
+	defer logging.Query(parent.ctx, time.Now(), query)
 
 	row := _db.QueryRowContext(parent.ctx, query, parent.Params...)
 	values := make([]any, len(columns))
@@ -216,7 +222,7 @@ func (parent *SQLite) First_(_db types.DBTX, columns []string) []any {
 		// No rows is a normal result (First returns the empty model); only
 		// real errors are logged and kept.
 		if !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("SQLite query failed: %v (%s)", err, query)
+			slog.ErrorContext(parent.ctx, "query failed", "error", err, "sql", query)
 			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		}
 		return nil
@@ -225,196 +231,63 @@ func (parent *SQLite) First_(_db types.DBTX, columns []string) []any {
 	return values
 }
 
-// Update
+// Update_ writes columns to the rows the query matches. It is an error that wraps
+// sql.ErrNoRows when there are none.
 func (parent *SQLite) Update_(_db types.DBTX, columns []string, values []any) error {
-
-	table := parent.table
-	var placeholders = make([]string, len(values))
-
-	var paramLenght int = len(parent.Params)
-	for index, v := range columns {
-		placeholders[index] = v + " = ?" + strconv.Itoa(paramLenght+index+1)
+	if err := errors.Join(parent.statementError, parent.checkColumns(columns)); err != nil {
+		return err
 	}
-
-	query := fmt.Sprintf("UPDATE %s SET %s ",
-		table, strings.Join(placeholders, ", "))
-
-	// Combine the values
-	var accumaltedValues = append(parent.Params, values...)
-
-	query = parent.queryUpdateMaker(query)
-	if _, err := _db.ExecContext(parent.ctx, query, accumaltedValues...); err != nil {
-		return fmt.Errorf("update %s: %w", table, err)
-	}
-	return nil
+	query, parameters := parent.updateSQL(columns, values)
+	return updateRows(parent.ctx, _db, parent.table, query, parameters)
 }
 
-// Delete
+// Delete_ deletes the row with id, or with nil every row the query matches.
 func (parent *SQLite) Delete_(_db types.DBTX, id any) error {
-
 	if id != nil {
-		parent.Where_("id", []any{id}) // Add the ID
+		parent.Where_("id", []any{id})
 	}
-	var query = parent.queryDeleteMaker()
-
+	if parent.statementError != nil {
+		return parent.statementError
+	}
+	query := parent.deleteSQL()
+	defer logging.Query(parent.ctx, time.Now(), query)
 	if _, err := _db.ExecContext(parent.ctx, query, parent.Params...); err != nil {
 		return fmt.Errorf("delete from %s: %w", parent.table, err)
 	}
-
 	return nil
 }
 
-func (parent *SQLite) querySelectMaker(columns []string) string {
-
-	keystring := strings.Join(columns, ",")
-	query := fmt.Sprintf("SELECT %s FROM %s", keystring, parent.table)
-
-	if len(parent.Conditions) > 0 {
-		query += strings.Join(parent.Conditions, " ")
-	}
-
-	if parent.shouldOrderBy {
-		query += " Order BY " + strings.Join(parent.orderBy, ", ")
-	}
-
-	if parent.withLimit {
-		query += " Limit " + strconv.Itoa(parent.limit)
-	}
-
-	if parent.withOffSet {
-		query += " OFFSET " + strconv.Itoa(parent.offSet)
-	}
-
-	if parent.lockClause != "" {
-		query += " " + parent.lockClause
-	}
-
-	return query
-}
-
-func (parent *SQLite) queryDeleteMaker() string {
-
-	query := fmt.Sprintf("DELETE FROM %s", parent.table)
-
-	if len(parent.Conditions) > 0 {
-		query += strings.Join(parent.Conditions, " ")
-	}
-	return query
-
-}
-
-func (parent *SQLite) queryUpdateMaker(query string) string {
-
-	if len(parent.Conditions) > 0 {
-		query += strings.Join(parent.Conditions, " ")
-	}
-	return query
-
-}
-
-func (parent *SQLite) SetTable(table string) {
-	parent.table = table
-}
-
-func (parent *SQLite) whereClause() string {
-
-	var clause string
-	if !parent.IsWhere {
-		clause = "WHERE"
-		parent.IsWhere = true
-	} else {
-		clause = "AND"
-
-	}
-	return clause
-}
-
 func (parent *SQLite) Where_(column string, input []any) types.IDrivers {
-
-	var paramNr = "?" + strconv.Itoa(len(parent.Params)+1)
-	var operator string
-	var value any
-	if len(input) == 1 {
-		operator = " = "
-		value = input[0]
-	} else {
-		operator = input[0].(string)
-		value = input[1]
-	}
-
-	var stringQuery = fmt.Sprintf(" %s %s %s "+paramNr, parent.whereClause(), column, operator)
-	parent.Conditions = append(parent.Conditions, stringQuery) // Postgress require $, mysql ?
-	parent.Params = append(parent.Params, value)
+	parent.where(column, input)
 	return parent
 }
 
 func (parent *SQLite) Or_(column string, value any) types.IDrivers {
-
-	var paramNr = "?" + strconv.Itoa(len(parent.Params)+1)
-	parent.Conditions = append(parent.Conditions, fmt.Sprintf("OR %s = "+paramNr, column))
-	parent.Params = append(parent.Params, value)
+	parent.orWhere(column, value)
 	return parent
 }
 
 func (parent *SQLite) WhereIn_(column string, values []any) types.IDrivers {
-	if len(values) == 0 {
-		// Avoid invalid SQL like "IN ()": nothing matches an empty list.
-		parent.Conditions = append(parent.Conditions, fmt.Sprintf(" %s 1 = 0", parent.whereClause()))
-		return parent
-	}
-
-	placeholders := make([]string, len(values))
-	for i := range values {
-		paramIndex := len(parent.Params) + 1 // PostgreSQL params start at $1
-		placeholders[i] = fmt.Sprintf("?%d", paramIndex)
-		parent.Params = append(parent.Params, values[i])
-	}
-
-	condition := fmt.Sprintf(" %s %s IN (%s)", parent.whereClause(), column, strings.Join(placeholders, ", "))
-	parent.Conditions = append(parent.Conditions, condition)
+	parent.whereIn(column, values)
 	return parent
 }
 
 func (parent *SQLite) WhereNull_(column string) types.IDrivers {
-	parent.Conditions = append(parent.Conditions, fmt.Sprintf(" %s %s IS NULL", parent.whereClause(), column))
+	parent.whereNull(column, "IS NULL")
 	return parent
 }
 
 func (parent *SQLite) WhereNotNull_(column string) types.IDrivers {
-	parent.Conditions = append(parent.Conditions, fmt.Sprintf(" %s %s IS NOT NULL", parent.whereClause(), column))
+	parent.whereNull(column, "IS NOT NULL")
 	return parent
 }
 
-func (parent *SQLite) OrderByDesc_(column string) {
-
-	parent.shouldOrderBy = true
-	parent.orderBy = append(parent.orderBy, column+" DESC")
-
-}
-
-func (parent *SQLite) OrderBy_(column string) {
-
-	parent.shouldOrderBy = true
-	parent.orderBy = append(parent.orderBy, column+" ASC")
-
-}
-
 func (parent *SQLite) LockForUpdate_() {
-	log.Println("WARNING: LockForUpdate() is not supported by SQLite and has no effect.")
+	slog.Warn("LockForUpdate() is not supported by SQLite and has no effect.")
 }
 
 func (parent *SQLite) SharedLock_() {
-	log.Println("WARNING: SharedLock() is not supported by SQLite and has no effect.")
-}
-
-func (parent *SQLite) Limit_(max int) {
-	parent.withLimit = true
-	parent.limit = max
-}
-
-func (parent *SQLite) OffSet_(max int) {
-	parent.withOffSet = true
-	parent.offSet = max
+	slog.Warn("SharedLock() is not supported by SQLite and has no effect.")
 }
 
 func (parent *SQLite) CreateMigrationTable() string {

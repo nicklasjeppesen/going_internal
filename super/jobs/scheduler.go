@@ -3,7 +3,7 @@
 // -----------------------------------------------------------------------------
 //
 // Scheduler triggers periodic background jobs and ensures that:
-// - each job runs on its own ticker loop,
+// - each job runs on its own loop, at an interval or at fixed times,
 // - executions do not overlap,
 // - shutdown waits for both ticker loops and active job executions to finish.
 //
@@ -13,10 +13,13 @@ package jobs
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nicklasjeppesen/going_internal/super/logging"
 )
 
 // Scheduler manages the lifecycle of periodic jobs.
@@ -45,74 +48,112 @@ func New() *Scheduler {
 	}
 }
 
-// CreateJob registers a periodic job and starts its scheduling loop immediately.
+// CreateJob registers a job and starts its scheduling loop immediately. The job
+// is triggered every Interval, or at the times of At.
 //
-// The job will be triggered on each ticker tick, but a new execution will not
-// start while a previous one is still running.
+// A new execution will not start while a previous one is still running. A job
+// that panics is logged and triggered again the next time.
 //
-// Returns an error if the scheduler has already been stopped.
+// Returns an error when the job doesn't have either an Interval or an At.
 func (s *Scheduler) CreateJob(job Job) error {
+	if job.Runner == nil {
+		return fmt.Errorf("job %q has no Runner", job.Title)
+	}
+	if job.At != nil && job.Interval != 0 {
+		return fmt.Errorf("job %q has both an Interval and an At, use one of them", job.Title)
+	}
+	if job.At == nil && job.Interval <= 0 {
+		return fmt.Errorf("job %q needs an Interval or an At", job.Title)
+	}
 
 	job.ctx = s.ctx
+	var jobIsRunning atomic.Bool
 	s.scheduler.Add(1)
 	go func() {
 		defer s.scheduler.Done()
-
-		ticker := time.NewTicker(job.Interval)
-		defer ticker.Stop()
-
-		var jobIsRunning atomic.Bool
-
-		for {
-			select {
-			case <-ticker.C: // Got a new ticket for starting a new job
-				if jobIsRunning.Load() {
-					log.Printf("job %q: already running, skipping ticket\n", job.Title)
-					continue
-				}
-
-				// Guard: do not start a new execution if shutdown was signalled
-				// between the ticker firing and reaching this point. Without this
-				// check, s.jobs.Add(1) could race with the s.jobs.Wait() call
-				// inside Stop(), which is explicitly unsafe per the sync package.
-				select {
-				case <-s.ctx.Done():
-					return
-				default:
-				}
-
-				var timoutContext context.Context
-				var cancel context.CancelFunc
-
-				if job.TerminateAfter != 0 {
-					timoutContext, cancel = context.WithTimeout(s.ctx, job.TerminateAfter)
-				} else {
-					timoutContext, cancel = context.WithCancel(s.ctx)
-				}
-				jobIsRunning.Store(true)
-				s.jobs.Add(1)
-
-				// Capture a local copy of job so each goroutine has its own
-				// isolated state. Setting ctx on the copy is therefore safe —
-				// no other goroutine touches this particular copy.
-				go func(copyJob Job, jobctx context.Context) {
-					defer s.jobs.Done()
-					defer cancel()
-					defer jobIsRunning.Store(false)
-
-					copyJob.ctx = jobctx
-					copyJob.Runner(copyJob)
-
-				}(job, timoutContext)
-			case <-s.ctx.Done():
-				fmt.Println("When a stop signal is received")
-				return
-
-			}
+		if job.At != nil {
+			s.runAtTimes(job, &jobIsRunning)
+		} else {
+			s.runAtIntervals(job, &jobIsRunning)
 		}
 	}()
 
 	return nil
+}
+
+func (s *Scheduler) runAtIntervals(job Job, jobIsRunning *atomic.Bool) {
+	ticker := time.NewTicker(job.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.trigger(job, jobIsRunning)
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
+// longestWait is how long runAtTimes waits before it looks at the clock again.
+// A timer doesn't notice that the clock is set or that the computer sleeps.
+const longestWait = time.Minute
+
+func (s *Scheduler) runAtTimes(job Job, jobIsRunning *atomic.Bool) {
+	next := job.At.Next(time.Now())
+	for !next.IsZero() {
+		// Round(0) compares with the clock on the wall.
+		wait := next.Sub(time.Now().Round(0))
+		if wait <= 0 {
+			s.trigger(job, jobIsRunning)
+			next = job.At.Next(time.Now())
+			continue
+		}
+		timer := time.NewTimer(min(wait, longestWait))
+		select {
+		case <-timer.C:
+		case <-s.ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+// trigger starts one execution of the job, unless the previous one is still
+// running.
+func (s *Scheduler) trigger(job Job, jobIsRunning *atomic.Bool) {
+	// Guard: do not start a new execution if shutdown was signalled between the
+	// ticker firing and reaching this point.
+	if s.ctx.Err() != nil {
+		return
+	}
+	if !jobIsRunning.CompareAndSwap(false, true) {
+		slog.Warn("job is still running, skipping this time", "job", job.Title)
+		return
+	}
+
+	// job is a copy, so each execution has its own isolated state.
+	var cancel context.CancelFunc
+	if job.TerminateAfter != 0 {
+		job.ctx, cancel = context.WithTimeout(s.ctx, job.TerminateAfter)
+	} else {
+		job.ctx, cancel = context.WithCancel(s.ctx)
+	}
+
+	// This runs in the scheduling loop, which Stop waits for before it waits
+	// for the jobs: Add can't race with that Wait.
+	s.jobs.Add(1)
+	go func() {
+		defer s.jobs.Done()
+		defer cancel()
+		defer jobIsRunning.Store(false)
+		// A panic in a goroutine would otherwise stop the whole app.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logging.Panic("job panicked", recovered, debug.Stack(), "job", job.Title)
+			}
+		}()
+		job.Runner(job)
+	}()
 }
 
 // Stop cancels the scheduler and waits until:

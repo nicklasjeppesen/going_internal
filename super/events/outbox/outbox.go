@@ -32,7 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"reflect"
 	"sync"
 	"time"
@@ -141,7 +141,7 @@ func (r *Relay) PublishAll(ctx context.Context, list ...events.Event) error {
 	flushCtx := db.WithoutTx(ctx)
 	db.AfterCommit(ctx, func() {
 		if err := r.Flush(flushCtx); err != nil {
-			log.Printf("outbox: %v", err)
+			slog.Error("outbox: delivery failed", "error", err)
 		}
 	})
 	return nil
@@ -185,7 +185,7 @@ func (r *Relay) Job() jobs.Job {
 				ctx = context.Background()
 			}
 			if err := r.Retry(ctx); err != nil {
-				log.Printf("outbox: %v", err)
+				slog.Error("outbox: delivery failed", "error", err)
 			}
 		},
 	}
