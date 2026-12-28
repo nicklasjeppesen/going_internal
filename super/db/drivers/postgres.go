@@ -8,10 +8,13 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nicklasjeppesen/going_internal/super/constants"
 	types "github.com/nicklasjeppesen/going_internal/super/db/types"
 	"github.com/nicklasjeppesen/going_internal/super/util"
+
+	_ "github.com/lib/pq" // registers the driver, also for the art CLI
 )
 
 // Postgress driver
@@ -46,6 +49,11 @@ func CreatePostgressDB(ctx context.Context) types.DBCreator {
 	var password = util.GetEnv(constants.DB_PASS, "")
 	var dbname = util.GetEnv(constants.DB_DATABASE, "")
 	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=disable", host, user, password, dbname)
+	if port := util.GetEnv(constants.DB_PORT, ""); port != "" {
+		// First, so it doesn't replace a port written in DB_HOST ("db port=5433"),
+		// which was the way to choose one when DB_PORT wasn't read.
+		ConnectionString = "port=" + port + " " + ConnectionString
+	}
 	return types.DBCreator{
 		Driver:           &PostgresDB{ctx: ctx, connectionString: ConnectionString},
 		ConnectionString: ConnectionString,
@@ -58,7 +66,51 @@ func (parent *PostgresDB) Clone() types.IDrivers {
 
 // Open returns the shared connection pool for the database. Do not Close it.
 func (parent *PostgresDB) Open(connectionString string) *sql.DB {
-	return sharedPool("postgres", connectionString)
+	return sharedPool("postgres", postgresDSN(connectionString))
+}
+
+// Times are in UTC, both the ones Going sends (inUTC) and the ones Postgres
+// makes, such as DEFAULT now() (postgresDSN). A TIMESTAMP column has no time
+// zone: Postgres stores the clock's time as it is and drops the zone, and it is
+// read back as UTC. Local times would be an hour or more off.
+
+// postgresDSN makes the connection's time zone UTC, unless the connection
+// string chooses one.
+func postgresDSN(connectionString string) string {
+	if strings.Contains(strings.ToLower(connectionString), "timezone") {
+		return connectionString
+	}
+	if strings.HasPrefix(connectionString, "postgres://") || strings.HasPrefix(connectionString, "postgresql://") {
+		if strings.Contains(connectionString, "?") {
+			return connectionString + "&timezone=UTC"
+		}
+		return connectionString + "?timezone=UTC"
+	}
+	return strings.TrimSpace(connectionString + " timezone=UTC")
+}
+
+// inUTC is value, with a time moved to UTC. It is the same moment.
+func inUTC(value any) any {
+	switch moment := value.(type) {
+	case time.Time:
+		return moment.UTC()
+	case *time.Time:
+		if moment != nil {
+			return moment.UTC()
+		}
+	case sql.NullTime:
+		moment.Time = moment.Time.UTC()
+		return moment
+	}
+	return value
+}
+
+func allInUTC(values []any) []any {
+	converted := make([]any, len(values))
+	for index, value := range values {
+		converted[index] = inUTC(value)
+	}
+	return converted
 }
 
 // Actions
@@ -112,6 +164,7 @@ func (parent *PostgresDB) ReadError_() error {
 func (parent *PostgresDB) Save_(_db types.DBTX, columns []string, values []any, returningValues []string) ([]any, error) {
 
 	table := parent.table
+	values = allInUTC(values)
 
 	var placeholders = make([]string, len(values))
 
@@ -186,7 +239,7 @@ func (parent *PostgresDB) Update_(_db types.DBTX, columns []string, values []any
 		table, strings.Join(placeholders, ", "))
 
 	// Combine the values
-	var accumaltedValues = append(parent.Params, values...)
+	var accumaltedValues = append(parent.Params, allInUTC(values)...)
 
 	query = parent.queryUpdateMaker(query)
 	// ExecContext, not QueryRowContext: a Row that is never scanned keeps its
@@ -291,7 +344,7 @@ func (parent *PostgresDB) Where_(column string, input []any) types.IDrivers {
 
 	var stringQuery = fmt.Sprintf(" %s %s %s "+paramNr, parent.whereClause(), column, operator)
 	parent.Conditions = append(parent.Conditions, stringQuery) // Postgress require $, mysql ?
-	parent.Params = append(parent.Params, value)
+	parent.Params = append(parent.Params, inUTC(value))
 	return parent
 }
 
@@ -299,7 +352,7 @@ func (parent *PostgresDB) Or_(column string, value any) types.IDrivers {
 
 	var paramNr = "$" + strconv.Itoa(len(parent.Params)+1)
 	parent.Conditions = append(parent.Conditions, fmt.Sprintf("OR %s = "+paramNr, column))
-	parent.Params = append(parent.Params, value)
+	parent.Params = append(parent.Params, inUTC(value))
 	return parent
 }
 
@@ -314,7 +367,7 @@ func (parent *PostgresDB) WhereIn_(column string, values []any) types.IDrivers {
 	for i := range values {
 		paramIndex := len(parent.Params) + 1 // PostgreSQL params start at $1
 		placeholders[i] = fmt.Sprintf("$%d", paramIndex)
-		parent.Params = append(parent.Params, values[i])
+		parent.Params = append(parent.Params, inUTC(values[i]))
 	}
 
 	condition := fmt.Sprintf(" %s %s IN (%s)", parent.whereClause(), column, strings.Join(placeholders, ", "))

@@ -11,6 +11,7 @@ const Prod = "prod"
 const DB_CONNECTION = "DB_CONNECTION"
 const DB_PATH = "DB_PATH"
 const DB_HOST = "DB_HOST"
+const DB_PORT = "DB_PORT" // Postgres; 5432 when it is empty
 const DB_USER = "DB_USER"
 const DB_PASS = "DB_PASS"
 const DB_DATABASE = "DB_DATABASE"
