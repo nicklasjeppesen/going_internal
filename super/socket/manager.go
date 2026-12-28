@@ -163,8 +163,15 @@ func (m *Manager) GetAppMessages() {
 		for {
 			var websocketMessage = websocketChannels.GetMessageToSocket()
 			if hub, ok := m.AllHubs[websocketMessage.URL]; ok {
-				hub.AppReceiver(websocketMessage)
+				receiveAppMessage(hub, websocketMessage)
 			}
 		}
 	}()
+}
+
+// receiveAppMessage gives the message to the hub. When the hub panics, the
+// messages after it are still received.
+func receiveAppMessage(hub IBaseHub, message channels.Socket) {
+	defer recoverPanic("websocket AppReceiver panicked", "hub", message.URL)
+	hub.AppReceiver(message)
 }

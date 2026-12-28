@@ -1,16 +1,19 @@
 package socket
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	auth "github.com/nicklasjeppesen/going_internal/super/auth"
+	"github.com/nicklasjeppesen/going_internal/super/logging"
 	struct_to_map "github.com/nicklasjeppesen/going_internal/super/util"
 )
 
@@ -151,7 +154,7 @@ func (client *Client) GetId() string {
 
 func (c *Client) closeConnection() {
 	c.closeOnce.Do(func() {
-		c.hub.CancelConnection(c) // Custom method.
+		c.cancelConnection()
 
 		c.sendMu.Lock()
 		c.closed = true
@@ -162,6 +165,44 @@ func (c *Client) closeConnection() {
 		c.hub.unregisterClient(c) // remove client from all rooms and, and messageHub client List
 		c.connection.Close()
 	})
+}
+
+// recoverPanic logs a panic in the app's hub. The hub runs in goroutines of the
+// websockets, where a panic would otherwise stop the whole app. Call it with
+// defer.
+func recoverPanic(message string, attributes ...any) {
+	if recovered := recover(); recovered != nil {
+		logging.Panic(message, recovered, debug.Stack(), attributes...)
+	}
+}
+
+// cancelConnection calls the app's CancelConnection. When it panics, the
+// client must still be removed and its connection closed.
+func (c *Client) cancelConnection() {
+	defer recoverPanic("websocket CancelConnection panicked", "hub", c.hub.GetBaseURl(), "client", c.GetId())
+	c.hub.CancelConnection(c)
+}
+
+// route calls the app's handler of the event. When it panics, the connection
+// stays open, as it does when the handler returns an error: the message was
+// read to its end, so the next one can be handled. Closing it would take the
+// client out of its rooms, and a page that connects again and repeats the
+// message would do so forever.
+func (c *Client) route(request Event) {
+	// The browser chooses the event, and it can be as long as a message.
+	attributes := []any{"hub", c.hub.GetBaseURl(), "event", fmt.Sprintf("%.100s", request.Type), "client", c.GetId()}
+	defer recoverPanic("websocket handler panicked", attributes...)
+
+	if err := c.hub.Routing(request, c); err != nil {
+		level := slog.LevelError
+		switch {
+		case errors.Is(err, ErrEventNotSupported):
+			level = slog.LevelWarn
+		case errors.Is(err, errClientClosed):
+			level = slog.LevelInfo // the visitor left before the answer was sent
+		}
+		slog.Log(context.Background(), level, "websocket handler failed", append(attributes, "error", err)...)
+	}
 }
 
 // readMessages will start the client to read messages and handle them
@@ -204,7 +245,7 @@ func (c *Client) readMessages() {
 		}
 
 		//------ CALL ROUTE HUB HERE! -------------//
-		c.hub.Routing(request, c)
+		c.route(request)
 	}
 }
 
