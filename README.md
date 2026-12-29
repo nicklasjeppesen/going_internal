@@ -8,8 +8,9 @@ An app builds `art` from its own `cmd/cli/art`, and the commands come from this 
 ```sh
 art key:encryption            # put a random key in DB_ENCRYPTION_KEYS in .env; stops when there already is one
 art key:encryption --rotate   # put a new key first and keep the old ones, which still decrypt
-art update                    # newest Going in go.mod, and install art again with its commands
+art update                    # newest Going in go.mod, art again with its commands, and the general skills
 art update v0.1.24            # a given version
+art skills:update             # only the general skills of the app's Going version, in .agents/skills
 ```
 
 `art update` also changes the version of Going the app itself runs on, since both come from this module. An app whose
@@ -18,6 +19,21 @@ art update v0.1.24            # a given version
 ```sh
 go get github.com/nicklasjeppesen/going_internal@latest && go mod tidy && go install ./cmd/cli/art
 ```
+
+### Skills
+
+`skills/` has the general skills: how a coding agent (and a person) builds an app on this version of Going. They are
+changed here, together with the code they describe, and an app gets those of the version in its `go.mod` with
+`art skills:update`. `art update` does it too, when the app has them already. They are written to `.agents/skills` and
+linked from `.claude/skills`, and `.agents/going-skills.json` remembers what was written (commit it), so:
+
+- an app's own skills, with other names, are never touched;
+- a general skill that was changed in the app stops the update before anything is written. Move the change to a skill of
+  the app's own, and use `art skills:update --force` to replace the file. `art update` still updates Going;
+- a skill that is no longer in Going is removed, unless it was changed in the app.
+
+Nothing about one app, and no path on one computer, belongs in `skills/`. Release notes for apps go in
+`skills/upgrading-going/SKILL.md`.
 
 ## Named routes and URLs
 

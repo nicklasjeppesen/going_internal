@@ -33,5 +33,6 @@ func GetCommands() []*cobra.Command {
 		commands.CertCmd,
 		commands.EncryptionKeyCmd,
 		commands.UpdateCmd,
+		commands.SkillsUpdateCmd,
 	}
 }

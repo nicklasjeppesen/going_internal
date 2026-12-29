@@ -1,0 +1,132 @@
+---
+name: upgrading-going
+description: Upgrades an app made from the Going template to a new release of the Going framework (github.com/nicklasjeppesen/going_internal), or tries an unreleased change through a local replace — reading what changed, applying it, dropping work-arounds the release fixed, and verifying. Use when asked to upgrade, update or bump Going / going_internal.
+---
+
+# Upgrading Going
+
+Changes to the framework itself, and to the general skills, are made in its own repository
+(`github.com/nicklasjeppesen/going_internal`), never from an app. `../going_internal` below is a checkout of it.
+
+## 1. Record the current version
+
+```sh
+go list -m -f '{{.Version}}{{if .Replace}} (replaced by {{.Replace.Path}}){{end}}' github.com/nicklasjeppesen/going_internal
+```
+
+## 2. Bump it, with its skills
+
+```sh
+art update vX.Y.Z    # or without a version: the newest. go.mod, go.sum, art itself and the general skills
+```
+
+An `art` from before v0.1.27 doesn't update the skills: run `art skills:update` yourself that one time.
+
+An `art` without `update`: `go get github.com/nicklasjeppesen/going_internal@vX.Y.Z && go mod tidy && go install ./cmd/cli/art`.
+
+The skills are those of the version in the app's `go.mod`, so they never describe something the app doesn't have. No
+skill is written when a general one was changed in the app, and the files are listed (Going is updated all the same):
+move what is the app's own to the app's own skill (`project-rules` in the template), and run
+`art skills:update --force`. Never use `--force` before you have read the differences. Skills with other names are never
+touched.
+
+To try an unreleased change, point at the local checkout while you work:
+
+```
+replace github.com/nicklasjeppesen/going_internal => ../going_internal
+```
+
+**Never commit or deploy a local `replace`.** Remove it and `go get` the released tag first.
+
+## 3. Read what changed
+
+The release notes below come with the new skills. For the details, read the new version itself:
+
+- `.agents/skills/writing-going-apps/scripts/going-docs.sh` (README and packages of the installed version);
+- `git -C ../going_internal log --oneline vOLD..vNEW` and the diff of the packages
+  the app uses;
+- `going-docs.sh <package>` (`go doc -all`) for each changed package.
+
+## 4. Apply it
+
+1. `go build ./...` shows every changed signature; fix each one.
+2. Search the app (`internal/`, `main.go`, `cmd/`) for changed APIs and behaviour.
+3. Read what changed in the skills (`git diff .agents/skills`): drop a work-around in the app that the release fixed.
+   Write a new pitfall you hit in the app's own skill, and suggest it for the general one if every app can hit it.
+4. Update the version where it is named: `AGENTS.md` and the app's own skill.
+
+Release notes from earlier upgrades:
+
+- v0.1.16: `Response.With`/`WithErrors` return a copy, so the shared `Response` no longer leaks between requests;
+  `HasMany.Attach` works like `Save`.
+- v0.1.17: path values fill every integer type (`int64` ids).
+- v0.1.18: named routes (`route.MustURL`, `route.To`, `RedirectRoute(…).Param/.Query/.Fragment`, `c.Route`,
+  `{{route}}`, `VerifyGoFiles`/`VerifyTemplates`); `Paginate(page, perPage)` with `r.PageNumber()`/`r.Paginated`
+  (the old `Pagination(r, n)` is gone); a failed SQL read no longer stops the server.
+- v0.1.19: casts `JSON`, `Nullable`, `Enum` and your own
+  `Cast`; `bool` and `time.Time` columns; `WhereNull`/`WhereNotNull`; `Err()` after `First()`/`Get()`;
+  `Update()`/`Delete()` on a loaded row only use its id; NULL stays NULL through an `Update()`; filters
+  work on `HasOne` and `WherePivotIn` keeps the other pivot filters. To check in the app:
+  - reading a column into another field type (`int32`, a slice) now panics instead of being skipped: use a cast;
+  - a nil pointer to a plain value is `null` in `ToJson()`, not `""`;
+  - an own `IDrivers` needs `Clone`, `ReadError_`, `WhereNull_` and `WhereNotNull_`.
+- v0.1.20: encrypted columns (`Encrypted`, `BlindIndex`, `WhereEncrypted`); callbacks on rows (`BeforeSave`,
+  `BeforeCreate`, `BeforeUpdate`, `BeforeDelete`); `-- +up`/`-- +down` in migrations, `art migrate:rollback` and
+  `art migrate:status`. To check in the app:
+  - test helpers and scripts that run the migration files themselves would run `-- +down` too: use Going's `Migrate`,
+    as `internal/tests/testdb` does;
+  - `art migrate` exits with an error code when a migration fails, so a deploy script can stop there;
+  - a row method already called `BeforeSave` (or one of the others) now runs, and fails the write when it isn't a
+    `func(context.Context) error`;
+  - a comment line in a migration that is only `-- +word` is read as a marker;
+  - an own `IDrivers` needs `Rollback` and `MigrationStatus`.
+- v0.1.21 (PostgreSQL only): times are written, compared and read in UTC; `art` works without the app importing
+  `lib/pq`; `DB_PORT` is read. To check in the app:
+  - rows already in `TIMESTAMP` columns were stored in local time (`updated_at` in the app's zone, `created_at` in the
+    server's) and aren't changed. If those zones weren't UTC, convert them once, with the app stopped and a backup
+    taken, and ask before you do it on a real database:
+    `UPDATE posts SET updated_at = updated_at AT TIME ZONE 'Europe/Copenhagen' AT TIME ZONE 'UTC'`;
+  - `TIMESTAMPTZ` columns were always right, but are now read in UTC: add `.In(location)` where a time is shown;
+  - a local `time.Time` saved in a `DATE` column gives the date in UTC, which can be the day before;
+  - a wrong `DB_PORT` in `.env` was ignored before and is used now. A port written in `DB_HOST` still wins.
+- v0.1.22 (security, upgrade every app): the app never signs with an empty `APP_KEY`, and `HashPassword` takes
+  passwords of any length. To check in the app:
+  - `app.Start()` stops when `APP_KEY` is missing or a comment. An `.env` copied from an older `example.env` has the
+    comment `# used to authenticate the user` as its key: set a real one (`openssl rand -hex 32`) in every environment
+    **before** you deploy. Never print the key when you check it;
+  - a password over 72 bytes was stored as an empty hash, so the user can't log in. Find them with
+    `SELECT id, email FROM users WHERE password = ''`, and let them choose a new password.
+- v0.1.23: soft delete (`SoftDelete`, `WithDeleted`, `OnlyDeleted`, `Restore`, `ForceDelete`); `WhereGroup`/`OrGroup`;
+  jobs at fixed times (`At: jobs.Daily("03:00")`); `LOG_FORMAT`, `LOG_LEVEL` and `DB_SLOW_QUERY_MS`; `Update()` writes
+  only changed columns; a panic in a job no longer stops the app. To check in the app:
+  - every `.Or(`: it now belongs only to the condition right before it, and was an alternative to all of them;
+  - `OrderBy`, `Where` and the like with anything but a column name (`"name DESC"`, `"COUNT(*)"`, `"LOWER(name)"`) now
+    fail the query. Search for them: the build doesn't show it;
+  - `Update()` on a row that is gone returns `sql.ErrNoRows` instead of nil;
+  - a misspelt `With("…")` is now an error in `Err()`;
+  - `Delete()` on a query follows `Limit`, `OffSet` and `OrderBy`;
+  - `CreateJob` returns an error without an `Interval` or an `At`;
+  - a `deleted_at` the app filters on itself: change `Nullable` to `SoftDelete` and drop the filters;
+  - a timer or a cron library used for a nightly job: use `At`;
+  - an own `IDrivers` needs `BeginGroup_`, `EndGroup_` and `SetScope_`.
+- v0.1.24: a panic in a websocket hub no longer stops the app, and errors from hub handlers are logged as
+  `websocket handler failed`. To check in the app: remove logging of errors a handler also returns, and keep secret
+  values out of their text.
+- v0.1.25 (only `art`): `art key:encryption [--rotate]` puts a key in `DB_ENCRYPTION_KEYS` in `.env` without printing it,
+  and `art update [version]` updates Going and installs `art` again.
+- v0.1.26 (only `art`): `make:controller` names views with a dot (`post.index`), and gives every view a `Title`. With
+  `--resource` it makes all seven actions, with the `id` where there is one; without, `Index` instead of `Home`. File
+  names are lower case, also in `make:apicontroller`. To check in the app: controllers made with an older `art` that
+  still have `View("post/index")` or a `destroy` in lower case.
+- v0.1.27 (only `art`): the general skills come with Going, and `art skills:update` puts those of the app's version in
+  `.agents/skills`. `art update` does it too from now on. The first time in an app that has them already, it
+  stops at the ones that differ: see step 2.
+
+## 5. Verify
+
+```sh
+gofmt -l . && go vet ./... && go test ./...
+```
+
+Then open the main pages in a running instance (`testing-going-apps`). Report the version from and to, what
+changed in the app, and the verification results.
