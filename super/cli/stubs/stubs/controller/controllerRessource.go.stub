@@ -5,25 +5,29 @@ type {{.Model}} struct {
 }
 
 func (c *{{.Model}}) Index() Result {
-	return View("{{.Name}}/index", Params{"Title": "Going App", "Message": "Welcome to Going"})
+	return View("{{.Name}}.index", Params{"Title": "Going App", "Message": "Welcome to Going"})
 }
 
 func (c *{{.Model}}) Create() Result {
-	return View("{{.Name}}/create", nil)
+	return View("{{.Name}}.create", Params{"Title": "Going App"})
 }
 
 func (c *{{.Model}}) Store(r Request) Result {
-	return View("{{.Name}}/index", nil)
+	return View("{{.Name}}.index", Params{"Title": "Going App"})
 }
 
 func (c *{{.Model}}) Show(id int) Result {
-	return View("{{.Name}}/show", nil)
+	return View("{{.Name}}.show", Params{"Title": "Going App"})
 }
 
-func (c *{{.Model}}) Update() Result {
-	return View("{{.Name}}/show", nil)
+func (c *{{.Model}}) Edit(id int) Result {
+	return View("{{.Name}}.edit", Params{"Title": "Going App"})
 }
 
-func (c *{{.Model}}) destroy() Result {
-	return View("{{.Name}}/index", nil)
+func (c *{{.Model}}) Update(id int, r Request) Result {
+	return View("{{.Name}}.show", Params{"Title": "Going App"})
+}
+
+func (c *{{.Model}}) Destroy(id int) Result {
+	return View("{{.Name}}.index", Params{"Title": "Going App"})
 }

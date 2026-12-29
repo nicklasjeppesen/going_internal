@@ -20,7 +20,9 @@ var ControllerCmd = &cobra.Command{
 }
 
 func CreateController(cmd *cobra.Command, args []string) {
-	name := args[0]
+	// The name is also the views' folder and the first part of their names
+	// (post.index), which are lower case however the name was typed.
+	name := helper.AllLower(args[0])
 
 	stubPath := "controller/controller.go.stub"
 	if resource {

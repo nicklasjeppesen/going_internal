@@ -18,7 +18,9 @@ var ControllerAPICmd = &cobra.Command{
 }
 
 func createAPIController(cmd *cobra.Command, args []string) {
-	name := args[0]
+	// The name is also the file's name and the route in the Swagger comments,
+	// which are lower case however the name was typed.
+	name := helper.AllLower(args[0])
 
 	stubPath := "controller/apicontroller.go.stub"
 

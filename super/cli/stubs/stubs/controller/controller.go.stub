@@ -4,7 +4,6 @@ type {{.Model}} struct {
 	ControllerBase
 }
 
-func (c *{{.Model}}) Home() Result {
+func (c *{{.Model}}) Index() Result {
 	return View("index", Params{"Title": "Going App", "Message": "Welcome to Going"})
-
 }
