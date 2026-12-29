@@ -1,6 +1,24 @@
 # going_internal
 Goings internal packages and code
 
+## The art CLI
+
+An app builds `art` from its own `cmd/cli/art`, and the commands come from this module. Run it from the app's root.
+
+```sh
+art key:encryption            # put a random key in DB_ENCRYPTION_KEYS in .env; stops when there already is one
+art key:encryption --rotate   # put a new key first and keep the old ones, which still decrypt
+art update                    # newest Going in go.mod, and install art again with its commands
+art update v0.1.24            # a given version
+```
+
+`art update` also changes the version of Going the app itself runs on, since both come from this module. An app whose
+`art` doesn't have the command yet gets it with:
+
+```sh
+go get github.com/nicklasjeppesen/going_internal@latest && go mod tidy && go install ./cmd/cli/art
+```
+
 ## Named routes and URLs
 
 Never build a path by hand. Give routes a name and ask for the URL by name,

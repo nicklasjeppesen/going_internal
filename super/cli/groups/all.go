@@ -11,4 +11,8 @@ var (
 		ID:    "Migrate",
 		Title: "Migrate",
 	}
+	ProjectGroup = &cobra.Group{
+		ID:    "project",
+		Title: "Project",
+	}
 )

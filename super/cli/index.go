@@ -14,6 +14,7 @@ func GetGroups() []*cobra.Group {
 	return []*cobra.Group{
 		groups.GeneratorGroup,
 		groups.MigrateGroup,
+		groups.ProjectGroup,
 	}
 }
 
@@ -30,5 +31,7 @@ func GetCommands() []*cobra.Command {
 		commands.MiddlewareCmd,
 		commands.JobsCmd,
 		commands.CertCmd,
+		commands.EncryptionKeyCmd,
+		commands.UpdateCmd,
 	}
 }
