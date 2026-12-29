@@ -121,11 +121,16 @@ Release notes from earlier upgrades:
 - v0.1.27 (only `art`): the general skills come with Going, and `art skills:update` puts those of the app's version in
   `.agents/skills`. `art update` does it too from now on. The first time in an app that has them already, it
   stops at the ones that differ: see step 2.
+- v0.1.28 (only `art` and the skills): `art check` runs the format check, `go vet` and every test, and shows only what is
+  wrong. The new skill `building-features` is the way from a wish to a checked feature. To do in the app:
+  - list `building-features` first under "Skills" in `AGENTS.md`, and `art check` under "Commands";
+  - without a test that opens every page, copy `internal/tests/http/pages` from the template. It needs the app's router
+    from `internal/app/providers/route` (`WebRouter`, called `mapwebRoute` before) and `testdb`.
 
 ## 5. Verify
 
 ```sh
-gofmt -l . && go vet ./... && go test ./...
+art check
 ```
 
 Then open the main pages in a running instance (`testing-going-apps`). Report the version from and to, what

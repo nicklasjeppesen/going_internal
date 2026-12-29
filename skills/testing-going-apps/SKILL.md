@@ -8,11 +8,12 @@ description: Writes and runs tests for a Going app — model tests, saving on a 
 ## What must be green
 
 ```sh
-gofmt -l . && go vet ./... && go test ./...
+art check
 ```
 
-Put the three behind one command (`make check`) as soon as the app has a Makefile. Then open the changed pages in
-a running instance before saying a change works. Fix the code, not the test, unless the rule itself changes.
+It checks the format, runs `go vet` and every test, shows only what is wrong, and ends with an error when something is.
+With an `art` older than v0.1.28: `gofmt -l . && go vet ./... && go test ./...`. Then open the changed pages in a running
+instance before saying a change works. Fix the code, not the test, unless the rule itself changes.
 
 ## Layout and the test database
 
@@ -36,10 +37,12 @@ a running instance before saying a change works. Fix the code, not the test, unl
 - **Model behaviour** without a database where you can; **saving** on the test database with a fake publisher
   (save, check what was published, roll back); **listeners** through Going's outbox relay on a real database.
 - **Rules and queries** get their own tests (who sees what, ordering, pagination).
-- **A smoke test that opens every route**: seed a database, log in, read the routes from `internal/routes/*.go`
-  (with `go/ast`, so a new page is covered by itself) and GET each one, expecting 200 and a title. A route with a
-  `{field}` needs a value; a page that rightly answers something else is listed with the reason. It catches a broken
-  read or a template missing a key (`missingkey=error`) without opening the page.
+- **A smoke test that opens every page**: `internal/tests/http/pages` gets every GET route on the app's router, logged in
+  and without a login, and expects 200, a title and no error in the log. It catches a template missing a key, a panic
+  and a read that fails (which gives an empty list, not an error page). A new page is covered by itself. You add:
+  - to `seed`: what the pages show, so lists have rows;
+  - to `addresses`: where to open a route with a `{field}` (`"/posts/{id}": "/posts/1"`);
+  - to `otherAnswers`: a page that rightly answers something else than 200, with the reason. Never to hide a fault.
 - **Access tests**: open every page as a user without access (another tenant, a non-member) and fail if the
   private data shows or the answer isn't 404.
 - **Route names**: `internal/tests/routes/route_names_test.go` runs `route.VerifyGoFiles` and

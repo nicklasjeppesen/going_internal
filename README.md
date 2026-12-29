@@ -11,6 +11,7 @@ art key:encryption --rotate   # put a new key first and keep the old ones, which
 art update                    # newest Going in go.mod, art again with its commands, and the general skills
 art update v0.1.24            # a given version
 art skills:update             # only the general skills of the app's Going version, in .agents/skills
+art check                     # the format, go vet and every test, showing only what is wrong
 ```
 
 `art update` also changes the version of Going the app itself runs on, since both come from this module. An app whose

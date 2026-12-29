@@ -132,7 +132,8 @@ that neither publishes, stores files nor has a before-action has no Loader. Read
 
 ## 4. Adding a feature (end-to-end)
 
-Each step names the skill with the details.
+Each step names the skill with the details. What to ask first, how to split a wish into parts and how to check it are in
+`building-features`.
 
 1. **Migration** (`database-and-models`): `art make:migration <name>`, or
    `internal/database/migrations/scripts/YYYYMMDDHHMMSS_<name>.sql`, with `-- +up` and `-- +down`.
