@@ -85,18 +85,21 @@ func init() {
 //   - busy_timeout makes a writer wait up to 5 seconds for the write lock.
 //   - txlock=immediate takes the write lock when a transaction begins, so two
 //     transactions can't deadlock while upgrading from reading to writing.
-//   - stmt_cache_size keeps the last statements of each connection prepared, so
-//     a query that runs again isn't parsed again.
 //   - mutex=no leaves out the locking around every value that is read. It is for
 //     several threads on one connection, and database/sql gives a connection to
 //     one at a time.
+//
+// _stmt_cache_size, which keeps statements prepared, is left out on purpose. They
+// fill the memory SQLite sets aside for a connection, and then every other
+// statement waits for one lock that all connections share. A small app with few
+// queries is some 10 % faster with it, but one with many different queries is
+// several times slower.
 var sqliteDefaults = []struct {
 	key, alias, value string
 }{
 	{"_journal_mode", "_journal", "WAL"},
 	{"_busy_timeout", "_timeout", "5000"},
 	{"_txlock", "", "immediate"},
-	{"_stmt_cache_size", "", "32"},
 	{"_mutex", "", "no"},
 }
 
