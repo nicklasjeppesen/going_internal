@@ -47,11 +47,15 @@ func answerBadInput(err error, w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"errors": problems})
 }
 
+// formDecoder reads every form. It remembers what the forms' structs look like,
+// and is safe to use from many requests at once.
+var formDecoder = form.NewDecoder()
+
 // decodeForm puts the submitted fields in target. Values that don't fit their
 // field are formErrors, together with what the rest of the form breaks of its
 // validate rules, so the user sees everything at once.
 func decodeForm(r *http.Request, target any) error {
-	err := form.NewDecoder().Decode(target, r.Form)
+	err := formDecoder.Decode(target, r.Form)
 	var misfits form.DecodeErrors
 	if !errors.As(err, &misfits) {
 		return err

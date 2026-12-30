@@ -171,6 +171,11 @@ Release notes from earlier upgrades:
     (`RateLimit` by a form value), the action ran with an empty one;
   - `.` and `..` as a value in `route.URL`, `route.MustURL`, `RedirectRoute` and `{{route …}}` are errors, and so is a
     slash in front of the value of `/{path...}`. Handle the error of `route.URL` where the value is from the user.
+- v0.1.32: a faster router, and nothing most apps have to change. `Addmiddleware` and `AddmiddlewareGroup` still work, but
+  `Middleware` does the same for both: `Middleware(one, two)`, `Middleware(middleware.WebMiddlewareGroup()...)`. JSON
+  that is a list or a map can be read with `RequestBody[[]T]` and `RequestBody[map[string]T]`, which gave a 500.
+  `AddRoutes` in the ORM lost random links when one of the routes lacked a value. Its links are now made as with
+  `route.URL`, so values are escaped, `{$}` and `{path...}` work, and an empty value gives no link but a line in the log.
 
 ## 5. Verify
 

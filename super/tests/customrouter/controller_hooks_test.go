@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -111,4 +112,12 @@ func TestBeforeActionRunsOncePerRequest(t *testing.T) {
 	if n := c.befores.Load(); n != 0 {
 		t.Errorf("Index: before ran %d times, want 0", n)
 	}
+}
+
+func post(mux *http.ServeMux, address, contentType, body string) string {
+	posted := httptest.NewRequest(http.MethodPost, address, strings.NewReader(body))
+	posted.Header.Set("Content-Type", contentType)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, posted)
+	return recorder.Body.String()
 }

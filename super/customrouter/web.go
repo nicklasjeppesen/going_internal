@@ -15,9 +15,7 @@ import (
 	"github.com/nicklasjeppesen/going_internal/super/route"
 )
 
-// Modifier defines a function signature that processes an HTTP response and request.
-//type Modifier func(w http.ResponseWriter, r *http.Request)
-
+// Modifier is a func that answers a request.
 type Modifier = request.Handler
 
 // NewMyRouter creates and initializes a new instance of MyRouter.
@@ -122,6 +120,7 @@ func (router *MyRouter) allMiddlewares() middlewarestdlib.MiddlewareGroup {
 // chaining, e.g.:
 //
 //	adminRouter := webrouter.Group("/admin").Middleware(authMiddleware)
+//	webrouter.Middleware(middleware.WebMiddlewareGroup()...) // a whole group of them
 func (router *MyRouter) Middleware(middlewares ...middlewarestdlib.Middleware) *MyRouter {
 	router.middlewares = append(router.middlewares, middlewares...)
 	return router
@@ -304,12 +303,6 @@ func (router *Route) current() *Route {
 	return &root.Handlers[router.index]
 }
 
-// httpHandler is an internal helper that constructs a Route (with parameter
-// injection via routeHandler) and appends it to the root router's Handlers.
-func (router *MyRouter) httpHandler(HTTPType string, path string, handler interface{}) *Route {
-	return router.dispatch(HTTPType, path, handler)
-}
-
 // rawHandler is an internal helper that registers a plain http.HandlerFunc
 // with no parameter extraction / reflection dispatch.
 func (router *MyRouter) rawHandler(HTTPType string, path string, handler request.Handler) *Route {
@@ -438,16 +431,18 @@ func (myRouter *MyRouter) isWithin(other *MyRouter) bool {
 	return false
 }
 
-// AddmiddlewareGroup registers a group of global middlewares onto the router.
+// AddmiddlewareGroup is Middleware for a group of middlewares.
+//
+// Deprecated: use Middleware(group...).
 func (myRouter *MyRouter) AddmiddlewareGroup(middlewares middlewarestdlib.MiddlewareGroup) *MyRouter {
-	myRouter.middlewares = append(myRouter.middlewares, middlewares...)
-	return myRouter
+	return myRouter.Middleware(middlewares...)
 }
 
-// Addmiddleware appends a single global middleware to the router.
+// Addmiddleware is Middleware for one middleware.
+//
+// Deprecated: use Middleware.
 func (myRouter *MyRouter) Addmiddleware(middleware middlewarestdlib.Middleware) *MyRouter {
-	myRouter.middlewares = append(myRouter.middlewares, middleware)
-	return myRouter
+	return myRouter.Middleware(middleware)
 }
 
 // RegisterRoutes registers all defined router Handlers into the provided net/http.ServeMux,
@@ -471,7 +466,11 @@ func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
 			maxBody: registeredRoute.maxBody,
 		})
 
-		saveNamedRoutes(registeredRoute)
+		// Route.Name has registered the name already, so normally this changes
+		// nothing. It panics when another route has taken the name.
+		if err := route.Register(registeredRoute.name, registeredRoute.httpType, registeredRoute.path); err != nil {
+			panic(err.Error())
+		}
 	}
 }
 
@@ -516,53 +515,10 @@ func (router Route) withoutPreflight() request.Handler {
 	}
 }
 
-/*
-func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
-	for _, route := range router.Handlers {
-		var handler = route.handler
-		var middlewares = route.middleware
-		var RouterMiddleware = router.middlewares
-
-		switch route.httpType {
-		case "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "QUERY":
-			r.HandleFunc(route.httpType+" "+route.path, chain(chain(handler, middlewares), RouterMiddleware))
-		default:
-			slog.Error("unsupported HTTP method", "method", route.httpType, "path", route.path)
-		}
-
-		saveNamedRoutes(route)
-	}
-}*/
-
-// chain wraps an http.HandlerFunc with a slice of middlewares, processing them
-// in reverse order (right to left / bottom to top).
-/*func chain(handler http.HandlerFunc, middlewares middlewarestdlib.MiddlewareGroup) http.HandlerFunc {
-	for i := len(middlewares) - 1; i >= 0; i-- {
-		handler = middlewares[i](handler)
-	}
-
-	return handler
-}*/
-
+// chain puts the middlewares around the handler, the first one outermost.
 func chain(handler request.Handler, middlewares middlewarestdlib.MiddlewareGroup) request.Handler {
 	for i := len(middlewares) - 1; i >= 0; i-- {
 		handler = middlewares[i](handler)
 	}
 	return handler
-}
-
-// saveNamedRoutes registers a route's name again when the routes are
-// registered on the mux. Route.Name has done it already, so normally this
-// changes nothing; it panics if another route has taken the name.
-func saveNamedRoutes(namedRoute Route) {
-	if namedRoute.disabled {
-		return
-	}
-	if namedRoute.name == "" {
-		return
-	}
-
-	if err := route.Register(namedRoute.name, namedRoute.httpType, namedRoute.path); err != nil {
-		panic(err.Error())
-	}
 }

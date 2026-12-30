@@ -31,6 +31,11 @@ type binding struct {
 // It is safe for concurrent use: controllers call Loader per request, so
 // Resolve runs from many goroutines at once.
 type Container struct {
+	// ready has the values that are built, for Resolve to find without the lock:
+	// every request asks for those of its controller's Loader. It is only changed
+	// with the lock held.
+	ready sync.Map // reflect.Type → reflect.Value
+
 	mu       sync.Mutex // guards everything below; never held while a factory runs
 	bindings map[reflect.Type]*binding
 
@@ -76,6 +81,7 @@ func (c *Container) Register(factory interface{}) *Container {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.bindings[factoryType.Out(0)] = &binding{bound: factoryType.Out(0), factory: reflect.ValueOf(factory)}
+	c.ready.Delete(factoryType.Out(0)) // the value of the binding it replaces
 	return c
 }
 
@@ -87,12 +93,12 @@ func (c *Container) Register(factory interface{}) *Container {
 // are wiring mistakes, found the first time the binding is resolved (normally at
 // startup).
 func (c *Container) Resolve(t reflect.Type) (reflect.Value, bool) {
+	if instance, built := c.ready.Load(t); built {
+		return instance.(reflect.Value), true
+	}
 	b := c.lookup(t)
 	if b == nil {
 		return reflect.Value{}, false
-	}
-	if instance, done := c.built(b); done {
-		return instance, true
 	}
 	if err := c.check(t, nil); err != nil {
 		panic(err)
@@ -114,9 +120,6 @@ func Resolve[T any](c *Container) T {
 	return out
 }
 
-// resolve is Resolve for the Loader code.
-func (c *Container) resolve(t reflect.Type) (reflect.Value, bool) { return c.Resolve(t) }
-
 // lookup is the binding of t, or nil.
 func (c *Container) lookup(t reflect.Type) *binding {
 	c.mu.Lock()
@@ -124,11 +127,11 @@ func (c *Container) lookup(t reflect.Type) *binding {
 	return c.bindings[t]
 }
 
-// built is the binding's value and true once its factory has run.
-func (c *Container) built(b *binding) (reflect.Value, bool) {
+// built reports whether the binding's factory has run.
+func (c *Container) built(b *binding) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return b.instance, b.done
+	return b.done
 }
 
 // check walks the factory parameters of t without calling anything, and
@@ -141,7 +144,7 @@ func (c *Container) check(t reflect.Type, chain []reflect.Type) error {
 		}
 	}
 	b := c.lookup(t)
-	if _, done := c.built(b); done {
+	if c.built(b) {
 		return nil
 	}
 
@@ -193,6 +196,9 @@ func (c *Container) build(b *binding) reflect.Value {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		b.instance, b.done, b.builder = instance, returned, ""
+		if returned && c.bindings[b.bound] == b { // not replaced in the meantime
+			c.ready.Store(b.bound, instance)
+		}
 		if outer := c.building[goroutine]; len(outer) > 1 {
 			c.building[goroutine] = outer[:len(outer)-1]
 		} else {

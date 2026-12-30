@@ -91,7 +91,7 @@ func (b *BaseController) AddBeforeAction(action func(request request.Requestbase
 	return before
 }
 
-// AddAfterAction registers an after-hook on the controllser.
+// AddAfterAction registers an after-hook on the controller.
 func (b *BaseController) AddAfterAction(action func(request request.Requestbase)) *AfterAction {
 	var after = &AfterAction{
 		Handler: action,
@@ -171,15 +171,16 @@ func containsFold(list []string, s string) bool {
 func buildControllerAction(container *Container, controller interface{}, methodName string) (Modifier, *routeAction) {
 	newController := controllerFactory(container, controller)
 	registered := newController()
+	method := findMethod(reflect.TypeOf(registered), methodName)
 	called := &routeAction{
 		name:       fmt.Sprintf("%T.%s", registered, methodName),
-		signature:  reflect.TypeOf(resolveControllerMethod(registered, methodName)), // fail fast at startup
+		signature:  method.of(registered).Type(), // panics when it doesn't exist
 		controller: registered,
 	}
 
 	return func(req *request.Requestbase) {
 		resolved := newController()
-		action := resolveControllerMethod(resolved, methodName)
+		action := method.of(resolved)
 
 		for _, before := range beforeActionsOf(resolved) {
 			if !actionApplies(methodName, before.only, before.except) {
@@ -229,13 +230,18 @@ func controllerFactory(container *Container, controller interface{}) func() inte
 	}
 
 	registered := value.Elem()
+	loader := findMethod(value.Type(), loaderName)
 	return func() interface{} {
-		instance := reflect.New(registered.Type())
-		instance.Elem().Set(registered)
-		if hooks, ok := instance.Interface().(hookResetter); ok {
+		pointer := reflect.New(registered.Type())
+		pointer.Elem().Set(registered)
+		instance := pointer.Interface()
+		if hooks, ok := instance.(hookResetter); ok {
 			hooks.resetHooks()
 		}
-		return asPointer(ResolveDependencies(container, instance.Interface()))
+		if !loader.exists() {
+			return instance
+		}
+		return asPointer(load(container, instance, loader.of(instance)))
 	}
 }
 
@@ -253,9 +259,12 @@ func afterActionsOf(controller interface{}) []*AfterAction {
 	return nil
 }
 
-// resolveController checks whether the controller defines a Loader(...) method.
-// If it does, each of Loader's parameters is treated as an interface type and
-// resolved from the container, then Loader is called.
+// loaderName is the method a controller gets its dependencies with.
+const loaderName = "Loader"
+
+// ResolveDependencies checks whether the controller defines a Loader(...) method.
+// If it does, each of Loader's parameters is resolved from the container by its
+// type, then Loader is called.
 //
 // Loader can either:
 //   - return the initialized controller (constructor style) — that return
@@ -266,44 +275,66 @@ func afterActionsOf(controller interface{}) []*AfterAction {
 //
 // If there's no Loader method at all, the controller is used as-is.
 func ResolveDependencies(container *Container, controller interface{}) interface{} {
-	value := reflect.ValueOf(controller)
-	loader := value.MethodByName("Loader")
+	loader := reflect.ValueOf(controller).MethodByName(loaderName)
 	if !loader.IsValid() {
 		return controller
 	}
+	return load(container, controller, loader)
+}
 
+// load calls the controller's Loader, see ResolveDependencies.
+func load(container *Container, controller interface{}, loader reflect.Value) interface{} {
 	loaderType := loader.Type()
-	args := make([]reflect.Value, loaderType.NumIn())
-	for i := 0; i < loaderType.NumIn(); i++ {
-		paramType := loaderType.In(i)
+	dependencies := make([]reflect.Value, loaderType.NumIn())
+	for index := range dependencies {
 		if container == nil {
 			panic(fmt.Sprintf("customrouter: %T defines Loader(...) with parameters but no Container was configured — call router.UseContainer(...)", controller))
 		}
-		dep, ok := container.resolve(paramType)
-		if !ok {
-			panic(fmt.Sprintf("customrouter: no dependency registered for %s (required by %T.Loader, param %d)", paramType, controller, i))
+		dependency, found := container.Resolve(loaderType.In(index))
+		if !found {
+			panic(fmt.Sprintf("customrouter: no dependency registered for %s (required by %T.Loader, param %d)", loaderType.In(index), controller, index))
 		}
-		args[i] = dep
+		dependencies[index] = dependency
 	}
 
-	results := loader.Call(args)
-	if len(results) > 0 {
-		return results[0].Interface()
+	if returned := loader.Call(dependencies); len(returned) > 0 {
+		return returned[0].Interface()
 	}
 	return controller
 }
 
-// resolveControllerMethod looks up a method by name on a controller instance using
-// reflection. Panics (at route-registration time, i.e. at startup) if the method
-// doesn't exist, so misconfigured routes fail fast instead of at request time.
-//
-// Note: if Home has a pointer receiver (func (c *HomeController) Home(...)),
-// you must pass a pointer to the controller (e.g. &HomeController{}), not a value.
-func resolveControllerMethod(controller interface{}, methodName string) interface{} {
-	value := reflect.ValueOf(controller)
-	method := value.MethodByName(methodName)
-	if !method.IsValid() {
-		panic(fmt.Sprintf("customrouter: method %q not found on controller %T (check spelling and pointer receiver)", methodName, controller))
+// controllerMethod is where a type of controller has one of its methods. A
+// controller is made again for every request, and finding a method by its name is
+// slow, so that is only done once.
+type controllerMethod struct {
+	name           string
+	controllerType reflect.Type
+	index          int // among the methods of the type; -1 when it has none of that name
+}
+
+func findMethod(controllerType reflect.Type, name string) controllerMethod {
+	index := -1
+	if method, found := controllerType.MethodByName(name); found {
+		index = method.Index
 	}
-	return method.Interface()
+	return controllerMethod{name: name, controllerType: controllerType, index: index}
+}
+
+func (method controllerMethod) exists() bool { return method.index >= 0 }
+
+// of is the method on this controller. It panics when the controller doesn't have
+// it. The router asks for each when a route is added, so a misspelt one stops the
+// app at the start.
+//
+// A method with a pointer receiver (func (c *HomeController) Home(...)) is only
+// found on a pointer to the controller (see asPointer).
+func (method controllerMethod) of(controller interface{}) reflect.Value {
+	value := reflect.ValueOf(controller)
+	if value.Type() != method.controllerType { // Loader returned another one than the last time
+		method = findMethod(value.Type(), method.name)
+	}
+	if !method.exists() {
+		panic(fmt.Sprintf("customrouter: method %q not found on controller %T (check spelling and pointer receiver)", method.name, controller))
+	}
+	return value.Method(method.index)
 }

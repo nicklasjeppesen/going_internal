@@ -9,16 +9,17 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	. "github.com/nicklasjeppesen/going_internal/super/collections"
-	"github.com/nicklasjeppesen/going_internal/super/customrouter/routeHelper"
 	drivers "github.com/nicklasjeppesen/going_internal/super/db/drivers"
 	"github.com/nicklasjeppesen/going_internal/super/db/internal/model"
 	relations "github.com/nicklasjeppesen/going_internal/super/db/relationship"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
 	"github.com/nicklasjeppesen/going_internal/super/events"
 	global "github.com/nicklasjeppesen/going_internal/super/global"
+	"github.com/nicklasjeppesen/going_internal/super/route"
 	struct_to_map "github.com/nicklasjeppesen/going_internal/super/util"
 )
 
@@ -156,6 +157,14 @@ func (parent *ParentDB[T]) GetWith() []string {
 	return parent.with
 }
 
+// AddRoutes gives each row the links of the routes whose names start with prefix,
+// in Routes. Their placeholders get the values of the row's columns, or those
+// given here for what a row doesn't have:
+//
+//	User{}.DB(ctx).AddRoutes("users", Responsehandler{"groupId": "1"}).Get()
+//
+// The links are made as with route.URL. A route that lacks a value gets no link,
+// and is logged.
 func (parent *ParentDB[T]) AddRoutes(prefix string, callback ...Responsehandler) *ParentDB[T] {
 	parent.route = prefix
 	if callback != nil {
@@ -164,34 +173,46 @@ func (parent *ParentDB[T]) AddRoutes(prefix string, callback ...Responsehandler)
 	return parent
 }
 
-// search for a key in systemholder and DBsetup
+// addRoutes gives the rows their links, see AddRoutes.
 func (parent *ParentDB[T]) addRoutes(data []T) []T {
+	placeholders := map[string][]string{} // of each route, by its name
+	for name, path := range global.GetRouteNamedMap() {
+		if strings.HasPrefix(name, parent.route) {
+			placeholders[name] = route.Fields(path)
+		}
+	}
 
-	var allRoutes = global.GetRouteNamedMap()
-	var urls = routeHelper.CollectValuesByPrefix(allRoutes, parent.route)
-
-	for _, _data := range data {
-		var keyValueURL = make(map[string]string) // map holdning values for for the input parameters.
-
-		for key, val := range _data.Values() {
-			keyValueURL[key] = fmt.Sprintf("%v", val.Getter())
+	failures := map[string][]error{} // by the route's name
+	for _, row := range data {
+		values := map[string]any{}
+		for column, value := range row.Values() {
+			values[column] = value.Getter()
+		}
+		for key, value := range parent.callback {
+			values[key] = value
 		}
 
-		if parent.callback != nil {
-			for key, value := range parent.callback {
-				keyValueURL[key] = value
+		links := map[string]string{}
+		for name, fields := range placeholders {
+			given := map[string]any{}
+			for _, field := range fields {
+				if value, found := values[field]; found {
+					given[field] = value
+				}
 			}
+			link, err := route.URL(name, given)
+			if err != nil {
+				failures[name] = append(failures[name], err)
+				continue
+			}
+			links[name] = link
 		}
-
-		var replaceURL, err = routeHelper.ReplaceURLPlaceholders(urls, keyValueURL)
-		if err != nil {
-			fmt.Println(err.Error())
-
-		}
-		_data.SetRoutes(replaceURL)
+		row.SetRoutes(links)
+	}
+	for name, errs := range failures {
+		slog.WarnContext(parent.ctx, "a route got no link", "route", name, "rows", len(errs), "first error", errs[0])
 	}
 	return data
-
 }
 
 // Select runs a raw SELECT and returns its rows as maps. Never write a value

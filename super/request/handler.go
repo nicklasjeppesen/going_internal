@@ -7,394 +7,136 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/nicklasjeppesen/going_internal/super/internal/action"
 )
 
-// Cache only the reflect.Type slices, NOT reflect.Value
-//var typeCache sync.Map // thread safe map[string][]reflect.Type
+// argument makes the value of one parameter of an action. values are those of
+// the path that no parameter has taken yet; it takes the first one when it needs
+// one.
+type argument func(w http.ResponseWriter, r *http.Request, values *[]string) (reflect.Value, error)
 
-/*
-func getParamTypes(fnValue reflect.Value) []reflect.Type {
+// planCache has the arguments of each kind of action, by its type. An action's
+// address can't be used for it: methods found by reflection all have the same.
+var planCache sync.Map // reflect.Type → []argument
 
-	fnKey := fnValue.Pointer() // More stable than .String()
-
-	var paramTypes []reflect.Type
-	if cached, ok := typeCache.Load(fnKey); ok {
-		paramTypes = cached.([]reflect.Type)
-	} else {
-		// Extract parameter types of the function, and cache them.
-		fnType := fnValue.Type()
-		numIn := fnType.NumIn()
-		paramTypes = make([]reflect.Type, numIn)
-		for i := 0; i < numIn; i++ {
-			paramTypes[i] = fnType.In(i)
-		}
-		typeCache.Store(fnKey, paramTypes)
+func getCallPlan(signature reflect.Type) []argument {
+	if cached, found := planCache.Load(signature); found {
+		return cached.([]argument)
 	}
-	return paramTypes
-}*/
-
-type ArgHandler func(w http.ResponseWriter, r *http.Request, argStrings []string, argIndex *int) (reflect.Value, error)
-
-type structMeta struct {
-	bodyFieldType reflect.Type
-	bodyIsPointer bool
-	requiredTags  []string // pre-parsed json tags for validation
-}
-
-var planCache sync.Map       // map[reflect.Type][]ArgHandler
-var structMetaCache sync.Map // map[reflect.Type]*structMeta
-
-func getCallPlan(fnValue reflect.Value) []ArgHandler {
-	// Key by the function's full type (signature), not fnValue.Pointer().
-	// reflect.Value.Pointer() is not unique for method values created via
-	// MethodByName(...).Interface() — they all share the same trampoline code
-	// pointer, so caching by it leaks one action's arg-plan to every other
-	// action, causing "reflect: Call using X as type Y" panics.
-	fnKey := fnValue.Type()
-
-	if cached, ok := planCache.Load(fnKey); ok {
-		return cached.([]ArgHandler)
+	plan := make([]argument, signature.NumIn())
+	for index := range plan {
+		plan[index] = argumentFor(signature.In(index))
 	}
-
-	fnType := fnValue.Type()
-	plan := make([]ArgHandler, 0, fnType.NumIn())
-
-	for i := 0; i < fnType.NumIn(); i++ {
-		paramType := fnType.In(i)
-		plan = append(plan, buildHandler(paramType))
-	}
-
-	planCache.Store(fnKey, plan)
+	planCache.Store(signature, plan)
 	return plan
 }
 
-func buildHandler(paramType reflect.Type) ArgHandler {
-	switch action.KindOf(paramType) {
+// argumentFor is the argument for a parameter of this type. It panics on a type
+// the router has nothing for, which it finds when the app starts (see the action
+// package).
+func argumentFor(parameter reflect.Type) argument {
+	switch action.KindOf(parameter) {
 	case action.ResponseWriter:
-		return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
+		return func(w http.ResponseWriter, _ *http.Request, _ *[]string) (reflect.Value, error) {
 			return reflect.ValueOf(w), nil
 		}
 
 	case action.HTTPRequest:
-		return func(_ http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
+		return func(_ http.ResponseWriter, r *http.Request, _ *[]string) (reflect.Value, error) {
 			return reflect.ValueOf(r), nil
 		}
 
 	case action.RequestBody:
-		meta := getStructMeta(paramType) // cachet metadata
-		return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
-			return handleRequestBodyWithMeta(w, r, paramType, meta)
-		}
+		return bodyArgument(parameter)
 
 	case action.Request:
-		return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
-			_, v := handleRequest(w, r, paramType)
-			return v, nil
+		return func(w http.ResponseWriter, r *http.Request, _ *[]string) (reflect.Value, error) {
+			given := reflect.New(parameter).Elem()
+			given.Field(0).Set(reflect.ValueOf(w))
+			given.Field(1).Set(reflect.ValueOf(r))
+			return given, nil
 		}
 
 	case action.SignedInteger:
-		// int, int8, int16, int32 and int64 (and named types of them, e.g. an
-		// ID type): the next path value, parsed for the type's size.
-		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
-			if *argIndex >= len(argStrings) {
-				return reflect.Value{}, fmt.Errorf("missing parameter")
-			}
-			v, err := strconv.ParseInt(argStrings[*argIndex], 10, paramType.Bits())
-			*argIndex++
-			if err != nil {
-				return reflect.Value{}, fmt.Errorf("invalid integer parameter")
-			}
-			return reflect.ValueOf(v).Convert(paramType), nil
-		}
+		// int, int8, int16, int32 and int64 (and named types of them, e.g. an ID
+		// type), parsed for the type's size.
+		return pathArgument(parameter, func(text string) (any, error) {
+			return strconv.ParseInt(text, 10, parameter.Bits())
+		})
 
 	case action.UnsignedInteger:
-		// uint, uint8, uint16, uint32 and uint64: the next path value, which
-		// must not be negative.
-		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
-			if *argIndex >= len(argStrings) {
-				return reflect.Value{}, fmt.Errorf("missing parameter")
-			}
-			v, err := strconv.ParseUint(argStrings[*argIndex], 10, paramType.Bits())
-			*argIndex++
-			if err != nil {
-				return reflect.Value{}, fmt.Errorf("invalid integer parameter")
-			}
-			return reflect.ValueOf(v).Convert(paramType), nil
-		}
+		return pathArgument(parameter, func(text string) (any, error) {
+			return strconv.ParseUint(text, 10, parameter.Bits())
+		})
 
 	case action.Text:
-		// string and named types of it, e.g. a Slug: the next path value.
-		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
-			if *argIndex >= len(argStrings) {
-				return reflect.Value{}, fmt.Errorf("missing parameter")
-			}
-			v := argStrings[*argIndex]
-			*argIndex++
-			return reflect.ValueOf(v).Convert(paramType), nil
+		return pathArgument(parameter, func(text string) (any, error) { return text, nil })
+	}
+	panic(fmt.Sprintf("request: an action can't take a %s", parameter))
+}
+
+// pathArgument is the argument that gets the next value of the path.
+func pathArgument(parameter reflect.Type, parse func(text string) (any, error)) argument {
+	return func(_ http.ResponseWriter, _ *http.Request, values *[]string) (reflect.Value, error) {
+		if len(*values) == 0 {
+			return reflect.Value{}, errors.New("missing parameter")
 		}
-	}
-
-	// fallback for any other structs
-	return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
-		_, v := handleStructValue(w, r, paramType)
-		return v, nil
+		parsed, err := parse((*values)[0])
+		*values = (*values)[1:]
+		if err != nil {
+			return reflect.Value{}, errors.New("invalid integer parameter")
+		}
+		return reflect.ValueOf(parsed).Convert(parameter), nil
 	}
 }
 
-func handleRequestBodyWithMeta(w http.ResponseWriter, r *http.Request, requestBodyStruct reflect.Type, meta *structMeta) (reflect.Value, error) {
-
-	// Create a new instance of the ORM struct (this part CANNOT be cached, see caveat)
-	elemType := meta.bodyFieldType
-	if meta.bodyIsPointer {
-		elemType = elemType.Elem()
+// bodyArgument is the argument for a RequestBodybase[T] or RequestBodybase[*T]:
+// the request, and its body read into a new T.
+func bodyArgument(parameter reflect.Type) argument {
+	bodyField, _ := parameter.FieldByName("Body")
+	bodyType := bodyField.Type
+	isPointer := bodyType.Kind() == reflect.Pointer
+	if isPointer {
+		bodyType = bodyType.Elem()
 	}
-	ormStruct := reflect.New(elemType)
-
-	// Parse the body into the new struct
-	if err := parseDataToOrm(r, ormStruct.Interface()); err != nil {
-		return reflect.Value{}, err
+	return func(w http.ResponseWriter, r *http.Request, _ *[]string) (reflect.Value, error) {
+		body := reflect.New(bodyType)
+		if err := parseDataToOrm(r, body.Interface()); err != nil {
+			return reflect.Value{}, err
+		}
+		if !isPointer {
+			body = body.Elem()
+		}
+		given := reflect.New(parameter).Elem()
+		given.Field(0).Set(reflect.ValueOf(Requestbase{w, r}))
+		given.Field(1).Set(body)
+		return given, nil
 	}
-
-	// Build the requestBody Wrapper
-	requestBody := reflect.New(requestBodyStruct).Elem()
-	requestBody.Field(0).Set(reflect.ValueOf(Requestbase{w, r}))
-
-	if meta.bodyIsPointer {
-		requestBody.Field(1).Set(ormStruct)
-	} else {
-		requestBody.Field(1).Set(ormStruct.Elem())
-	}
-
-	return requestBody, nil
 }
 
-func CallUnknownFunc(fn interface{}, argStrings []string, w http.ResponseWriter, r *http.Request) {
-	fnValue := reflect.ValueOf(fn)
-	plan := getCallPlan(fnValue)
+// CallUnknownFunc calls an action with what its parameters ask for, and answers
+// with what it returns. The action is a func, or the reflect.Value of one, such
+// as a method the router has found on a controller. values are those of the path,
+// in its order.
+func CallUnknownFunc(called interface{}, values []string, w http.ResponseWriter, r *http.Request) {
+	function, isValue := called.(reflect.Value)
+	if !isValue {
+		function = reflect.ValueOf(called)
+	}
 
-	args := make([]reflect.Value, 0, len(plan))
-	argIndex := 0
-
-	for _, handler := range plan {
-		v, err := handler(w, r, argStrings, &argIndex)
+	plan := getCallPlan(function.Type())
+	arguments := make([]reflect.Value, len(plan))
+	for index, makeArgument := range plan {
+		value, err := makeArgument(w, r, &values)
 		if err != nil {
 			answerBadInput(err, w, r)
 			return
 		}
-		args = append(args, v)
+		arguments[index] = value
 	}
-
-	returnValues := fnValue.Call(args)
-	handleReturnValues(returnValues, w, r)
-}
-
-func getStructMeta(t reflect.Type) *structMeta {
-	if cached, ok := structMetaCache.Load(t); ok {
-		return cached.(*structMeta)
-	}
-
-	field, _ := t.FieldByName("Body")
-	bodyType := field.Type
-	isPtr := bodyType.Kind() == reflect.Ptr
-
-	elemType := bodyType
-	if isPtr {
-		elemType = bodyType.Elem()
-	}
-
-	tags := make([]string, 0, elemType.NumField())
-	for i := 0; i < elemType.NumField(); i++ {
-		tag := strings.Split(elemType.Field(i).Tag.Get("json"), ",")[0]
-		if tag != "" && tag != "-" {
-			tags = append(tags, tag)
-		}
-	}
-
-	meta := &structMeta{bodyFieldType: bodyType, bodyIsPointer: isPtr, requiredTags: tags}
-	structMetaCache.Store(t, meta)
-	return meta
-}
-
-/*
-func CallUnknownFunc(fn interface{}, argStrings []string, w http.ResponseWriter, r *http.Request) {
-	fnValue := reflect.ValueOf(fn)
-	paramTypes := getParamTypes(fnValue)
-
-	args := make([]reflect.Value, 0, len(paramTypes))
-	argIndex := 0
-
-	for _, paramType := range paramTypes {
-
-		// Inject ResponseWriter
-		if paramType.Name() == "ResponseWriter" {
-			args = append(args, reflect.ValueOf(w))
-			continue
-		}
-
-		// Inject *http.Request
-		if paramType == reflect.TypeOf((*http.Request)(nil)) {
-			args = append(args, reflect.ValueOf(r))
-			continue
-		}
-
-		// Handle structs/pointers
-		if paramType.Kind() == reflect.Struct ||
-			paramType.Kind() == reflect.Pointer {
-
-			err, value := handleStructValue(w, r, paramType)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-
-			args = append(args, value)
-			continue
-		}
-
-		// Normal URL/string arguments
-		if argIndex >= len(argStrings) {
-			http.Error(w, "missing parameter", http.StatusBadRequest)
-			return
-		}
-
-		value, err := parseArgument(argStrings[argIndex], paramType)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		args = append(args, value)
-		argIndex++
-	}
-
-	returnValues := fnValue.Call(args)
-	handleReturnValues(returnValues, w, r)
-}
-*/
-
-/*
-func parseArgument(arg string, t reflect.Type) (reflect.Value, error) {
-
-	switch t.Kind() {
-
-	case reflect.Int:
-		v, err := strconv.Atoi(arg)
-		if err != nil {
-			return reflect.Value{}, fmt.Errorf("invalid integer parameter")
-		}
-		return reflect.ValueOf(v), nil
-
-	case reflect.String:
-		return reflect.ValueOf(arg), nil
-
-	default:
-		return reflect.Value{}, fmt.Errorf(
-			"unsupported parameter type: %s",
-			t.String(),
-		)
-	}
-}
-*/
-
-func handleStructValue(w http.ResponseWriter, r *http.Request, paramType reflect.Type) (error, reflect.Value) {
-	switch {
-	case strings.HasPrefix(paramType.Name(), "RequestBodybase["):
-		return handleRequestBody(w, r, paramType)
-	case strings.HasPrefix(paramType.Name(), "Requestbase"):
-		return handleRequest(w, r, paramType)
-	}
-	return errors.New("wrong input type"), reflect.Value{}
-}
-
-func handleRequest(w http.ResponseWriter, r *http.Request, paramType reflect.Type) (error, reflect.Value) {
-	meta := reflect.New(paramType).Elem()
-	meta.FieldByIndex([]int{0}).Set(reflect.ValueOf(w))
-	meta.FieldByIndex([]int{1}).Set(reflect.ValueOf(r))
-	return nil, meta
-}
-
-func handleRequestBody(w http.ResponseWriter, r *http.Request, requestBodyStruct reflect.Type) (error, reflect.Value) {
-	if err, requestBodyField := getRequestBodyFieldBody(w, r, requestBodyStruct); err != nil {
-		fmt.Println("Error in hanndleRequestBody")
-		return err, reflect.Value{}
-	} else {
-		return nil, buildRequestBody(requestBodyStruct, w, r, requestBodyField)
-	}
-}
-
-func getRequestBodyFieldBody(w http.ResponseWriter, r *http.Request, requestBodyStruct reflect.Type) (error, reflect.Value) {
-	if err, requestBodyField := getRequestBodyField(requestBodyStruct, w); err != nil {
-		return err, reflect.Value{}
-	} else {
-		return requestBodyFieldWithData(requestBodyField, r)
-	}
-}
-
-func getRequestBodyField(requestBodyStruct reflect.Type, w http.ResponseWriter) (error, reflect.StructField) {
-	field, ok := requestBodyStruct.FieldByName("Body")
-	if !ok {
-		return errors.New("Struct must contain Body field"), reflect.StructField{}
-	}
-	return nil, field
-}
-
-func requestBodyFieldWithData(requestBodyField reflect.StructField, r *http.Request) (error, reflect.Value) {
-	if err, ormStruct := createOrmStruct(requestBodyField.Type); err != nil {
-		return err, reflect.Value{}
-	} else {
-		err = parseDataToOrm(r, ormStruct.Interface())
-
-		return err, ormStruct
-	}
-}
-
-func createOrmStruct(ormStructReflect reflect.Type) (error, reflect.Value) {
-
-	if ormStructReflect.Kind() == reflect.Ptr {
-		ormStructReflect = ormStructReflect.Elem()
-	}
-	ormStruct := reflect.New(ormStructReflect)
-	return nil, ormStruct
-}
-
-/*
-func validateRequiredJSONFields(body []byte, t reflect.Type) error {
-	var keyMap map[string]json.RawMessage
-	if err := json.Unmarshal(body, &keyMap); err != nil {
-		return fmt.Errorf("invalid JSON format")
-	}
-
-	for i := 0; i < t.NumField(); i++ {
-
-		tag := t.Field(i).Tag.Get("json")
-		tag = strings.Split(tag, ",")[0] // Suggested by AI, needs to be checked
-
-		if tag == "" || tag == "-" {
-			continue
-		}
-
-		if _, ok := keyMap[tag]; !ok {
-			return fmt.Errorf("missing key: %s", tag)
-		}
-	}
-
-	return nil
-}*/
-
-func buildRequestBody(paramType reflect.Type, w http.ResponseWriter, r *http.Request, body reflect.Value) reflect.Value {
-	requestBody := reflect.New(paramType).Elem()
-	requestBody.Field(0).Set(reflect.ValueOf(Requestbase{w, r}))
-
-	if requestBody.Field(1).Type().Kind() == reflect.Ptr {
-		requestBody.Field(1).Set(body)
-	} else {
-		requestBody.Field(1).Set(body.Elem())
-	}
-	return requestBody
+	handleReturnValues(function.Call(arguments), w, r)
 }
 
 // handleReturnValues answers with what an action returned:
