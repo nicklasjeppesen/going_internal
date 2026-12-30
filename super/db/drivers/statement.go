@@ -417,3 +417,13 @@ func updateRows(ctx context.Context, _db types.DBTX, table, query string, parame
 	}
 	return nil
 }
+
+// scanTargets are count pointers to an any, for reading a row into.
+func scanTargets(count int) []any {
+	both := make([]any, 2*count) // one slice, since this is made for every row
+	values, pointers := both[:count:count], both[count:]
+	for i := range values {
+		pointers[i] = &values[i]
+	}
+	return pointers
+}

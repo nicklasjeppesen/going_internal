@@ -77,6 +77,8 @@ func (app App) Start() {
 		log.Fatal(err)
 	}
 
+	cleanUpLessOften()
+
 	// 1. Setup services
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

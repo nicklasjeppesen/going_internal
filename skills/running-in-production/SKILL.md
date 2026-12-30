@@ -34,6 +34,9 @@ Going's docs: `.agents/skills/writing-going-apps/scripts/going-docs.sh app`.
   SQLite in WAL mode and a busy timeout (`?_journal_mode=WAL&_busy_timeout=5000`).
 - **PostgreSQL** is `DB_CONNECTION=Postgres` (capital P) with `DB_HOST`, `DB_PORT` (5432 when empty), `DB_USER`, `DB_PASS`
   and `DB_DATABASE`. Going connects without TLS (`sslmode=disable`): keep the database on a private network.
+  An app has at most 20 connections, and further queries wait for their turn. PostgreSQL takes 100 in all, so there is
+  room for four instances; with more of them, or a bigger database, set it in `main.go`:
+  `db.Pool().SetMaxOpenConns(10)` and `SetMaxIdleConns(10)`.
 - Add a `/health` route that answers without login.
 - **Run `art migrate` in the deploy**, before the new version starts: the template doesn't run migrations at start-up.
   It exits with an error code when one fails; stop the deploy there. Test a new one on a copy of the production

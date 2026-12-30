@@ -111,14 +111,14 @@ func (c *Response) PrintJson(_v any, httpStatusCode ...int) func(http.ResponseWr
 		if len(httpStatusCode) > 0 {
 			w.WriteHeader(httpStatusCode[0])
 		}
-		output, _ := ToJSON(_v)
-		fmt.Fprintln(w, output)
+		if json.NewEncoder(w).Encode(HasJsonFunc(_v)) != nil {
+			fmt.Fprintln(w)
+		}
 	}
 }
 
 func ToJSON(s any) (string, error) {
-	s = HasJsonFunc(s)
-	b, err := json.Marshal(s)
+	b, err := json.Marshal(HasJsonFunc(s))
 	if err != nil {
 		return "", err
 	}

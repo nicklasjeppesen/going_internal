@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,7 +28,8 @@ type SystemFields struct {
 	Columns   types.Columns            `hidden:"true"`
 	Pivots    map[string]any           `json:"pivots"` // pivots map, over values in a many to many relationship
 	Routes    map[string]string        `json:"routes"` // routes the the model
-	dbCreator types.DBCreator          `json:"-"`
+	dbCreator types.DBCreator          `json:"-"`      // set with SetDBConnection, or else the connector's
+	connector connector                `json:"-"`
 	self      func() types.IRepository `json:"-"`
 
 	// storedRow is what the row is known to hold, or nil when the model wasn't
@@ -82,10 +84,19 @@ func (dbsys *SystemFields) SetSelf(a func() types.IRepository) {
 
 // Allow the function to return it child type, even it dont know it.
 func (dbsys *SystemFields) CopySelf() types.IRepository {
+	if dbsys.self == nil && dbsys.connector != nil {
+		return dbsys.connector.copySelf()
+	}
 	return dbsys.self()
 }
 
 func (dbsys *SystemFields) PrimaryKey() any {
+	if _, own := dbsys.Columns["id"]; !own {
+		if dbsys.Id == 0 {
+			return nil
+		}
+		return dbsys.Id
+	}
 	key, _ := dbsys.Value(dbsys.PrimaryKeyName())
 	return key
 }
@@ -103,19 +114,24 @@ func (dbsys *SystemFields) checkValue(key string) (types.ValueHolder, error) {
 	if val, ok := dbsys.systemHolder(key); ok {
 		return val, nil
 	}
-	return types.ValueHolder{}, errors.New("key does not exists")
+	return types.ValueHolder{}, errUnknownKey
 }
+
+var errUnknownKey = errors.New("key does not exists")
 
 // look for a a given value first for system, then for Custom defined value
 func (dbsys *SystemFields) Value(key string) (any, error) {
-	if cast, ok := dbsys.mapping(key).(Cast); ok {
-		return cast.ToDatabase()
+	if _, ok := dbsys.Columns[key]; ok {
+		mapped := dbsys.mapping(key)
+		if cast, ok := mapped.(Cast); ok {
+			return cast.ToDatabase()
+		}
+		return readProperty(mapped), nil
 	}
-	if val, err := dbsys.checkValue(key); err == nil {
+	if val, ok := dbsys.systemHolder(key); ok {
 		return val.Getter(), nil
-	} else {
-		return nil, err
 	}
+	return nil, errUnknownKey
 }
 
 // look for a a given value first for system, then for Custom defined value
@@ -215,10 +231,11 @@ func (dbsys *SystemFields) CreateRelationShip(relationshipHolder types.IRelation
 
 // Get the columns of the model except from the system cols
 func (dbsys *SystemFields) GetKeys() []string {
-	var keys = []string{}
-	for key := range dbsys.DBSetUp().ValueHolder {
+	var keys = make([]string, 0, len(dbsys.Columns))
+	for key := range dbsys.Columns {
 		keys = append(keys, key)
 	}
+	slices.Sort(keys) // the same query gets the same SQL, so its statement can be used again
 	return keys
 }
 
@@ -304,7 +321,20 @@ func (dbsys *SystemFields) SetValueholderValue(key string, value any) error {
 // Return the default DB connnection based on the env file
 // Maybe this should be removed to factory in Driver
 func (dbsys *SystemFields) DBConnection() types.DBCreator {
+	if dbsys.dbCreator.Driver == nil && dbsys.connector != nil {
+		return dbsys.connector.connection()
+	}
 	return dbsys.dbCreator
+}
+
+// connector makes the model's connection when it is needed: its ParentDB.
+type connector interface {
+	connection() types.DBCreator
+	copySelf() types.IRepository
+}
+
+func (dbsys *SystemFields) setConnector(connector connector) {
+	dbsys.dbCreator, dbsys.connector = types.DBCreator{}, connector
 }
 
 // Return the default DB connnection based on the env file
@@ -319,24 +349,33 @@ func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []an
 	if len(values) == 0 {
 		return nil
 	}
-	storedColumns := make(map[string]storedColumn, len(keys))
+	row := &storedRow{keys: keys, values: values}
 	var readErrors []error
 	for index, key := range keys {
 		var value = *(values[index].(*any))
-		readError := dbsys.setProperty(dbsys.mapping(key), value)
+		mapped := dbsys.mapping(key)
+		if index < 64 && readAsIs(mapped, value) {
+			row.asRead |= 1 << index
+			continue
+		}
+		readError := dbsys.setProperty(mapped, value)
 		if readError != nil {
 			readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, readError))
 		}
 		if stored, ok := dbsys.storedAs(key, value, readError); ok {
-			storedColumns[key] = stored
+			row.columns = append(row.columns, namedColumn{key, stored})
 		}
 	}
 	for index, key := range syskeys {
+		if dbsys.setSystemColumn(key, *(values[len(keys)+index].(*any))) {
+			continue
+		}
 		if err := dbsys.setProperty(dbsys.systemProperty(key), *(values[len(keys)+index].(*any))); err != nil {
 			readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, err))
 		}
 	}
-	dbsys.storedRow = &storedRow{id: dbsys.PrimaryKey(), columns: storedColumns}
+	row.id = dbsys.PrimaryKey()
+	dbsys.storedRow = row
 	return errors.Join(readErrors...)
 }
 
@@ -353,35 +392,94 @@ func (dbsys *SystemFields) DBSetUp() types.DBMapper {
 // Valueholder gives a getter and a setter to a struct value
 func (dbsys *SystemFields) valueHolder(ptr any) types.ValueHolder {
 	return types.ValueHolder{
-		Getter: func() any {
-			switch p := ptr.(type) {
-			case Cast:
-				value, _ := p.ToDatabase()
-				return value
-			case *string:
-				return *p
-			case *int64:
-				return *p
-			case int64:
-				return p
-			case *float64:
-				return *p
-			case float64:
-				return p
-			case *bool:
-				return *p
-			case *time.Time:
-				return *p
-			default:
-				return p
-			}
-		},
+		Getter: func() any { return readProperty(ptr) },
 		Setter: func(val any) {
 			if err := dbsys.setProperty(ptr, val); err != nil {
 				panic(fmt.Sprintf("db: %v", err))
 			}
 		},
 	}
+}
+
+// readProperty is the value of the property that ptr points at, or is a cast of.
+func readProperty(ptr any) any {
+	switch p := ptr.(type) {
+	case Cast:
+		value, _ := p.ToDatabase()
+		return value
+	case *string:
+		return *p
+	case *int64:
+		return *p
+	case int64:
+		return p
+	case *float64:
+		return *p
+	case float64:
+		return p
+	case *bool:
+		return *p
+	case *time.Time:
+		return *p
+	default:
+		return p
+	}
+}
+
+// setSystemColumn sets a system column when value has the type it always has.
+func (dbsys *SystemFields) setSystemColumn(key string, value any) bool {
+	ok := false
+	switch key {
+	case "id":
+		var id int64
+		if id, ok = value.(int64); ok {
+			dbsys.Id = id
+		}
+	case "created_at":
+		var moment time.Time
+		if moment, ok = value.(time.Time); ok {
+			dbsys.Created_at = moment
+		}
+	case "updated_at":
+		var moment time.Time
+		if moment, ok = value.(time.Time); ok {
+			dbsys.Updated_at = moment
+		}
+	}
+	return ok
+}
+
+// readAsIs sets the property when it has the type the database gave. Then what
+// it is written as is value itself.
+func readAsIs(ptr any, value any) bool {
+	switch p := ptr.(type) {
+	case *string:
+		if text, ok := value.(string); ok {
+			*p = text
+			return true
+		}
+	case *int64:
+		if number, ok := value.(int64); ok {
+			*p = number
+			return true
+		}
+	case *float64:
+		if number, ok := value.(float64); ok {
+			*p = number
+			return true
+		}
+	case *bool:
+		if truth, ok := value.(bool); ok {
+			*p = truth
+			return true
+		}
+	case *time.Time:
+		if moment, ok := value.(time.Time); ok {
+			*p = moment
+			return true
+		}
+	}
+	return false
 }
 
 // setProperty sets the property that ptr points at, or is a cast of, from a
@@ -441,8 +539,10 @@ func (dbsys *SystemFields) timeOf(value any) (any, error) {
 	if bytes, ok := value.([]byte); ok {
 		value = string(bytes)
 	}
-	if text, ok := value.(string); ok && dbsys.dbCreator.Driver != nil {
-		return dbsys.dbCreator.Driver.ParseTime_(text)
+	if text, ok := value.(string); ok {
+		if driver := dbsys.DBConnection().Driver; driver != nil {
+			return driver.ParseTime_(text)
+		}
 	}
 	return value, nil
 }

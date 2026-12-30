@@ -156,10 +156,7 @@ func (parent *PostgresDB) Get_(_db types.DBTX, columns []string) [][]any {
 
 	for rows.Next() {
 
-		values := make([]any, len(columns))
-		for i := range values {
-			values[i] = new(any) // create addressable placeholder
-		}
+		values := scanTargets(len(columns))
 
 		if err := rows.Scan(values[:]...); err != nil {
 			slog.ErrorContext(parent.ctx, "reading a row failed", "error", err, "sql", query)
@@ -236,11 +233,7 @@ func (parent *PostgresDB) First_(_db types.DBTX, columns []string) []any {
 	defer logging.Query(parent.ctx, time.Now(), query)
 
 	row := _db.QueryRowContext(parent.ctx, query, parent.Params...)
-	values := make([]any, len(columns))
-
-	for i := range values {
-		values[i] = new(any) // create addressable placeholder
-	}
+	values := scanTargets(len(columns))
 
 	if err := row.Scan(values[:]...); err != nil {
 		// No rows is a normal result (First returns the empty model); only

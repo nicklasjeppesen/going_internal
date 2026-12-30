@@ -70,14 +70,19 @@ func (parent *ParentDB[T]) softDeleteColumn() (string, bool) {
 // queryDriver is the driver with the query's conditions, and the one that
 // leaves out deleted rows.
 func (parent *ParentDB[T]) queryDriver() types.IDrivers {
+	driver := parent.connection().Driver
+	parent.setScope(driver)
+	return driver
+}
+
+func (parent *ParentDB[T]) setScope(driver types.IDrivers) {
 	if column, ok := parent.softDeleteColumn(); ok {
-		parent.creator.Driver.SetScope_(map[deletedRows]string{
+		driver.SetScope_(map[deletedRows]string{
 			withoutDeleted: column + " IS NULL",
 			withDeleted:    "",
 			onlyDeleted:    column + " IS NOT NULL",
 		}[parent.deletedRows])
 	}
-	return parent.creator.Driver
 }
 
 // WithDeleted makes the query see soft deleted rows too.
@@ -108,7 +113,7 @@ func (parent *ParentDB[T]) noSoftDelete() error {
 type deletedRowsCopier interface{ copyDeletedRows(from any) }
 
 func (parent *ParentDB[T]) copyDeletedRows(from any) {
-	if model, ok := from.(interface{ seenDeletedRows() deletedRows }); ok {
+	if model, ok := from.(interface{ seenDeletedRows() deletedRows }); ok && model.seenDeletedRows() != parent.deletedRows {
 		parent.deletedRows = model.seenDeletedRows()
 		parent.queryDriver()
 	}
