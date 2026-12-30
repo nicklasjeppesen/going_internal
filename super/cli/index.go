@@ -35,5 +35,6 @@ func GetCommands() []*cobra.Command {
 		commands.UpdateCmd,
 		commands.SkillsUpdateCmd,
 		commands.CheckCmd,
+		commands.RouteListCmd,
 	}
 }

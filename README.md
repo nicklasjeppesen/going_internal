@@ -12,6 +12,7 @@ art update                    # newest Going in go.mod, art again with its comma
 art update v0.1.24            # a given version
 art skills:update             # only the general skills of the app's Going version, in .agents/skills
 art check                     # the format, go vet and every test, showing only what is wrong
+art route:list [text]         # every route with its middleware, or those with the text in them
 ```
 
 `art update` also changes the version of Going the app itself runs on, since both come from this module. An app whose
@@ -187,6 +188,22 @@ ws.Resource("/opslag", board).Name("board").
 ```
 
 ### Listing routes
+
+`art route:list` shows every route of the app with its middleware, in the order a request goes through it:
+
+```
+$ art route:list posts
+Middleware: LoggingMiddleware > CsrfMiddleware > AuthMiddleware
+
+  METHOD  PATH         NAME         ACTION                           OWN MIDDLEWARE
+  GET     /posts       posts.index  controller.PostController.Index  -
+  POST    /posts       posts.store  controller.PostController.Store  RateLimit(…)
+
+2 routes
+```
+
+Without a text it shows all of them. It runs `RegisterMaps` in `internal/app/providers/route`; the app isn't
+started. Routes added to the app's `http.ServeMux` directly (`/assets/`, Swagger) are not shown. In Go code:
 
 ```go
 route.Fprint(os.Stdout, router.Routes()) // every route on the router, before RegisterRoutes

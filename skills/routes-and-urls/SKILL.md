@@ -15,6 +15,11 @@ README's "Named routes and URLs".
   (groups nest and inherit middleware; see `web.go` and `api.go`); per-route middleware with `.AddMiddleware(…)`.
   A group's middleware is for all its routes, also those added before `.Middleware(…)`, so a route that must be open
   goes on another group. `Addprefix` works on the routes already there too.
+- **See what a route goes through** with `art route:list` (v0.1.33): method, path, name, action and middleware,
+  outermost first. `art route:list admin` shows only the routes with the text in one of them, such as a part of the
+  path, a controller or a middleware. Run it after a change of routes or middleware, to see that a route that needs a
+  login is under the login's middleware. It names the middleware only: what `AuthMiddleware` lets through without a
+  login (`publicRoutes`) is in the middleware itself. Routes put on the `http.ServeMux` directly aren't shown.
 - `router.Resource("/posts", new(PostController))` adds the CRUD routes the controller has. `Only` and `Except` limit
   them, in any order.
 - **Every route has a name**, `area.action` (`posts.index`, `posts.show`, `posts.comments.store`).

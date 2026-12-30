@@ -455,6 +455,7 @@ func (myRouter *MyRouter) Addmiddleware(middleware middlewarestdlib.Middleware) 
 // change the wrong thing, when it is used.
 func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
 	checkRoutes(router.Handlers)
+	router.writeRoutes()
 
 	for _, registeredRoute := range router.Handlers {
 		if registeredRoute.disabled {

@@ -176,6 +176,8 @@ Release notes from earlier upgrades:
   that is a list or a map can be read with `RequestBody[[]T]` and `RequestBody[map[string]T]`, which gave a 500.
   `AddRoutes` in the ORM lost random links when one of the routes lacked a value. Its links are now made as with
   `route.URL`, so values are escaped, `{$}` and `{path...}` work, and an empty value gives no link but a line in the log.
+- v0.1.33: `art route:list [text]` shows the routes with their middleware (see `routes-and-urls`). Nothing to change in the
+  app; list it under "Commands" in `AGENTS.md`.
 
 ## 5. Verify
 
