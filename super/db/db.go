@@ -14,6 +14,7 @@ import (
 	. "github.com/nicklasjeppesen/going_internal/super/collections"
 	"github.com/nicklasjeppesen/going_internal/super/customrouter/routeHelper"
 	drivers "github.com/nicklasjeppesen/going_internal/super/db/drivers"
+	"github.com/nicklasjeppesen/going_internal/super/db/internal/model"
 	relations "github.com/nicklasjeppesen/going_internal/super/db/relationship"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
 	"github.com/nicklasjeppesen/going_internal/super/events"
@@ -52,6 +53,52 @@ func (activerecord *ActiveRecord[T]) HasManyMorph[U IDBConnection[U]](relationFr
 
 func (activerecord *ActiveRecord[T]) BelongsToMorph[U IRepository](relatedModels []U, delegateAble string) *relations.BelongsToMorphRelation[U] {
 	return relations.NewBelongsToMorph(delegateAble, relatedModels, activerecord)
+}
+
+// The relations use these through the model package.
+func init() {
+	model.CopyRow = func(row any) any {
+		if record, ok := row.(interface{ copyRow() any }); ok {
+			return record.copyRow()
+		}
+		return row
+	}
+	model.Type = func(parent any) reflect.Type {
+		if record, ok := parent.(interface{ modelType() reflect.Type }); ok {
+			return record.modelType()
+		}
+		return nil
+	}
+}
+
+func (activerecord *ActiveRecord[T]) modelType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
+
+func (activerecord *ActiveRecord[T]) record() *ActiveRecord[T] { return activerecord }
+
+// copyRow is another model of the same row, with the same values. BelongsToMany
+// uses it when several parents have the same related row: each needs its own
+// Pivots.
+func (activerecord *ActiveRecord[T]) copyRow() any {
+	original := *activerecord.dbChild
+	copied := activerecord.newRow()
+	holder, ok := any(copied).(interface{ record() *ActiveRecord[T] })
+	if !ok {
+		return original
+	}
+	// The properties are copied, but not what ActiveRecord keeps: its columns
+	// point at the properties of the model they were made for.
+	record := *holder.record()
+	reflect.ValueOf(copied).Elem().Set(reflect.ValueOf(original).Elem())
+	record.Id, record.Created_at, record.Updated_at = activerecord.Id, activerecord.Created_at, activerecord.Updated_at
+	record.RelationshipsHolder = maps.Clone(activerecord.RelationshipsHolder)
+	record.RelationCounts = maps.Clone(activerecord.RelationCounts)
+	record.Pivots, record.Routes = maps.Clone(activerecord.Pivots), activerecord.Routes
+	record.storedRow, record.recordedEvents = activerecord.storedRow, nil
+	record.with, record.readError = activerecord.with, activerecord.readError
+	*holder.record() = record
+	return copied
 }
 
 func (activerecord *ActiveRecord[T]) ToJson() map[string]any {
@@ -147,12 +194,19 @@ func (parent *ParentDB[T]) addRoutes(data []T) []T {
 
 }
 
-// Execute a raw select query, and return the result
-func (parent *ParentDB[T]) Select(query string) ([]map[string]any, error) {
+// Select runs a raw SELECT and returns its rows as maps. Never write a value
+// into the query: put a ? there and give the value as an argument. ? works on
+// both databases, $1, $2, … only on Postgres.
+//
+//	rows, err := User{}.DB(ctx).Select("SELECT name FROM users WHERE age > ?", 25)
+func (parent *ParentDB[T]) Select(query string, arguments ...any) ([]map[string]any, error) {
 
 	var conn = parent.DbConn()
 
-	rows, err := conn.QueryContext(parent.ctx, query)
+	if len(arguments) > 0 {
+		query = parent.creator.Driver.Rebind_(query)
+	}
+	rows, err := conn.QueryContext(parent.ctx, query, drivers.InUTC(arguments)...)
 	if err != nil {
 		return nil, err
 	}
@@ -411,12 +465,15 @@ func (parent *ParentDB[T]) Save() (T, error) {
 		return object, err
 	}
 
+	var readErrors []error
 	for i, value := range returningValues {
-		object.SetValue(value, dbResult[i])
+		if err := object.SetValue(value, dbResult[i]); err != nil {
+			readErrors = append(readErrors, fmt.Errorf("the row was inserted into %s, but its %s couldn't be read: %w", object.GetTable(), value, err))
+		}
 	}
 	model.wrote(keys, values, _db)
 
-	return object, nil
+	return object, errors.Join(readErrors...)
 }
 
 func (parent *ParentDB[T]) WhereNonGeneric(column string, value ...any) IRepository {
@@ -464,7 +521,9 @@ func (parent *ParentDB[T]) First() T {
 		return *parent.dbChild
 	}
 
-	parent.readError = child.AddDBVal(keys, syskeys, values)
+	if parent.readError = child.AddDBVal(keys, syskeys, values); parent.readError != nil {
+		slog.ErrorContext(parent.ctx, "a value couldn't be read", "error", parent.readError)
+	}
 	loadedRow(child)
 
 	for _, relation := range parent.with {
@@ -523,8 +582,8 @@ func (parent *ParentDB[T]) CheckingRelationForMany(childs []ISystemFields, relat
 // Err is why the last Get, First or pagination of this query failed, or nil. A
 // failed query looks like one without rows, so ask Err when the difference
 // matters. No rows is not an error. Failing With and WithCount queries are
-// included, also a name With doesn't find, and so are values a cast couldn't read (the rows are still
-// returned).
+// included, also a name With doesn't find, and so are values that couldn't be
+// read (the rows are still returned).
 //
 //	query := Todo{}.DB(ctx).Where("status", "open")
 //	todos := query.Get()
@@ -552,7 +611,7 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 
 	var _db = parent.DbConn()
 
-	child := (*parent.dbChild).DB(parent.ctx)
+	child := parent.newRow()
 	var keys = child.GetKeys()
 	var syskeys = child.Systemcolumns()
 	var accKeys = append(keys, syskeys...)
@@ -565,7 +624,7 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 
 	for i, values := range allvalues {
 
-		var object = (*parent.dbChild).DB(parent.ctx)
+		var object = parent.newRow()
 		if err := object.AddDBVal(keys, syskeys, values); err != nil {
 			rowErrors = append(rowErrors, fmt.Errorf("row with id %v: %w", object.PrimaryKey(), err))
 		}
@@ -574,6 +633,9 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 		mylist = append(mylist, object)
 	}
 
+	if len(rowErrors) > 0 {
+		slog.ErrorContext(parent.ctx, "values couldn't be read", "rows", len(rowErrors), "first error", rowErrors[0])
+	}
 	parent.readError = errors.Join(append(rowErrors, parent.readError)...)
 
 	if len(result) != 0 && len(parent.with) != 0 {
@@ -590,6 +652,18 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 	}
 
 	return mylist
+}
+
+// newRow is an empty model for a row the query found. It is in the query's
+// transaction and runs on the query's connection.
+func (parent *ParentDB[T]) newRow() T {
+	row := (*parent.dbChild).DB(parent.GetCtx())
+	if _, inTransaction := parent.dbconn.(*sql.Tx); parent.dbconn != nil && !inTransaction {
+		if connected, ok := any(row).(interface{ SetDbConn(DBTX) }); ok {
+			connected.SetDbConn(parent.dbconn)
+		}
+	}
+	return row
 }
 
 // writeDriver is a driver for writing the model's own row. The query the model
@@ -651,20 +725,42 @@ func (parent *ParentDB[T]) rowWriter() (rowWriter, error) {
 // Delete deletes the model's own row, no matter which conditions it was loaded
 // with. BeforeDelete runs first (see callbacks.go). On a query that isn't a
 // loaded model (it has no id), it deletes every row the conditions match, up to
-// its Limit, and no callbacks run.
+// its Limit, and no callbacks run. Without conditions that would be the whole
+// table, so then it is an error.
 //
 // A model with a SoftDelete column keeps its rows and only marks them as
 // deleted: see soft_delete.go, and ForceDelete.
 func (parent *ParentDB[T]) Delete() error {
+	if err := parent.checkDelete(); err != nil {
+		return err
+	}
 	if column, ok := parent.softDeleteColumn(); ok {
 		return parent.softDelete(column)
 	}
-	return parent.ForceDelete()
+	return parent.forceDelete()
+}
+
+// checkDelete is an error when a delete would hit the whole table. An empty
+// model looks like a query without conditions, such as the Item of a relation
+// that With didn't load.
+func (parent *ParentDB[T]) checkDelete() error {
+	child := *parent.dbChild
+	if child.PrimaryKey() != nil || parent.queryError != nil || parent.deletedRows == onlyDeleted || parent.creator.Driver.IsLimited_() {
+		return nil
+	}
+	return fmt.Errorf("delete from %s: the model has no id and the query has no conditions, so it would delete every row", child.GetTable())
 }
 
 // ForceDelete is Delete, but the rows are removed from the database also when
 // the model has a SoftDelete column.
 func (parent *ParentDB[T]) ForceDelete() error {
+	if err := parent.checkDelete(); err != nil {
+		return err
+	}
+	return parent.forceDelete()
+}
+
+func (parent *ParentDB[T]) forceDelete() error {
 	child := *parent.dbChild
 	if child.PrimaryKey() == nil {
 		if parent.queryError != nil {
@@ -690,22 +786,34 @@ func (parent *ParentDB[T]) Transaction(fn func(tx *sql.Tx) error) error {
 	pool := parent.creator.Driver.Open(parent.creator.ConnectionString) // shared pool
 	return transactionOn(parent.ctx, pool, func(ctx context.Context) error {
 		tx := TxFrom(ctx)
-		old := parent.dbconn
-		parent.dbconn = tx
-		defer func() { parent.dbconn = old }()
+		oldConnection, oldContext := parent.dbconn, parent.ctx
+		parent.dbconn, parent.ctx = tx, ctx
+		defer func() { parent.dbconn, parent.ctx = oldConnection, oldContext }()
 		return fn(tx)
 	})
 }
 
 // WithTx sets a transaction on the model and returns it for chaining.
-// Use this inside a Transaction callback to attach the tx to other models.
+// Use this inside a Transaction callback to attach the tx to other models. The
+// rows the model finds and its relations are in the transaction too.
 func (parent *ParentDB[T]) WithTx(tx *sql.Tx) T {
 	parent.dbconn = tx
 	return *parent.dbChild
 }
 
+// GetCtx is the context the model was made with. After WithTx it carries that
+// transaction, so what is made with it joins.
 func (parent *ParentDB[T]) GetCtx() context.Context {
-	return parent.ctx
+	tx, ok := parent.dbconn.(*sql.Tx)
+	if !ok || tx == nil || tx == TxFrom(parent.ctx) {
+		return parent.ctx
+	}
+	ctx := parent.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pool := parent.creator.Driver.Open(parent.creator.ConnectionString)
+	return context.WithValue(ctx, txKey{}, txState{tx: tx, pool: pool})
 }
 
 /*

@@ -3,6 +3,7 @@ package drivers
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,7 +16,7 @@ import (
 	"github.com/nicklasjeppesen/going_internal/super/logging"
 	"github.com/nicklasjeppesen/going_internal/super/util"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3" // also registers the driver
 )
 
 // SQLite3 driver see for help - https://www.sqlitetutorial.net/sqlite-go/
@@ -24,29 +25,32 @@ type SQLite struct {
 	statement
 	readError error // why the last Get_ or First_ failed
 	ctx       context.Context
+	path      string // the connection string
 }
 
-func newSQLite(ctx context.Context) *SQLite {
-	return &SQLite{ctx: ctx, statement: statement{placeholder: "?", offSetNeedsLimit: true}}
+func newSQLite(ctx context.Context, path string) *SQLite {
+	return &SQLite{ctx: ctx, path: path, statement: statement{placeholder: "?", offSetNeedsLimit: true, longList: sqliteList}}
+}
+
+// sqliteList is a list as a JSON array.
+func sqliteList(values any) (string, any) {
+	encoded, _ := json.Marshal(values) // sameType leaves out what can't be
+	return "IN (SELECT value FROM json_each(%s))", string(encoded)
 }
 
 func CreateSQLite(ctx context.Context) types.DBCreator {
-	var dbpath = util.GetEnv(constants.DB_PATH, "")
-	return types.DBCreator{
-		Driver:           newSQLite(ctx),
-		ConnectionString: dbpath,
-	}
+	return CreateSQLiteCustom(ctx, util.GetEnv(constants.DB_PATH, ""))
 }
 
 func CreateSQLiteCustom(ctx context.Context, dbpath string) types.DBCreator {
 	return types.DBCreator{
-		Driver:           newSQLite(ctx),
+		Driver:           newSQLite(ctx, dbpath),
 		ConnectionString: dbpath,
 	}
 }
 
 func (parent *SQLite) Clone() types.IDrivers {
-	return newSQLite(parent.ctx)
+	return newSQLite(parent.ctx, parent.path)
 }
 
 // Open returns the shared connection pool for the database. Do not Close it.
@@ -98,6 +102,18 @@ func sqliteDSN(connectionString string) string {
 		separator = "&"
 	}
 	return connectionString + separator + strings.Join(add, "&")
+}
+
+// Rebind_ is query as it is: SQLite's placeholders are ?.
+func (parent *SQLite) Rebind_(query string) string {
+	return query
+}
+
+// ParseTime_ reads a time stored as text. SQLite has no time type: a column
+// declared TIMESTAMP, DATETIME or DATE is read as a time by the sqlite3 package,
+// one declared TEXT as the text it is. Both are read the same way.
+func (parent *SQLite) ParseTime_(text string) (time.Time, error) {
+	return parseTime(strings.TrimSuffix(text, "Z"), sqlite3.SQLiteTimestampFormats)
 }
 
 // Actions
@@ -156,6 +172,7 @@ func (parent *SQLite) Save_(_db types.DBTX, columns []string, values []any, retu
 	if err := parent.checkColumns(columns); err != nil {
 		return nil, err
 	}
+	values = InUTC(values)
 
 	var placeholders = make([]string, len(values))
 	for i := range values {
@@ -318,10 +335,10 @@ func (parent *SQLite) MigrationStatus(folder string) ([]types.MigrationStatus, e
 }
 
 func (parent *SQLite) withMigrator(folder string, run func(*migrator) error) error {
-	database, err := sql.Open("sqlite3", util.GetEnv(constants.DB_PATH, ""))
+	database, err := sql.Open("sqlite3", parent.path)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
-	return migrate(parent.ctx, database, parent.CreateMigrationTable(), folder, run)
+	return migrate(parent.ctx, database, parent.CreateMigrationTable(), folder, nil, run)
 }

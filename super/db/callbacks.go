@@ -68,7 +68,7 @@ func (parent *ParentDB[T]) runCallbacks(names ...string) error {
 		if callback == nil {
 			continue
 		}
-		if err := callback(parent.ctx); err != nil {
+		if err := callback(parent.GetCtx()); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}

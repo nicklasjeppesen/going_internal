@@ -126,6 +126,24 @@ Release notes from earlier upgrades:
   - list `building-features` first under "Skills" in `AGENTS.md`, and `art check` under "Commands";
   - without a test that opens every page, copy `internal/tests/http/pages` from the template. It needs the app's router
     from `internal/app/providers/route` (`WebRouter`, called `mapwebRoute` before) and `testdb`.
+- v0.1.29: many fixes in the ORM. `BelongsTo` reads in the transaction, each parent has its own `Pivots`,
+  `OrderByPivot` works, `Attach` takes pivot values, a relation can be built on another one, `With` works on any number
+  of rows, `Select` takes parameters, and two `art migrate` at once wait for each other on PostgreSQL. To check in the
+  app:
+  - every `Delete()` and `ForceDelete()` on a query without conditions is now an error: add
+    `Where("id", ">", 0)` where the whole table is meant;
+  - on SQLite times are written and compared in UTC. Show them with `.In(location)`, and see the note on `DATE` columns
+    under v0.1.21. Rows written in local time have an offset such as `+01:00` in the text. They are read right, but
+    compared and sorted wrongly by the database until they are converted, once, with a backup taken, and ask before you
+    do it on a real database:
+    `UPDATE posts SET updated_at = strftime('%Y-%m-%d %H:%M:%f+00:00', updated_at) WHERE updated_at LIKE '%+01:00'`
+    (for each time column and offset, `+02:00` in the summer);
+  - a value that doesn't fit its field gives an empty field and an error in `Err()` and the log, not a panic;
+  - rows from `WithTx(tx).Get()` belong to the transaction, and can't be written after it has ended;
+  - `Paginate` with a size under 1 gives one row per page;
+  - `SetRelationshipHolder` replaces what was loaded, where it added to it before;
+  - `relationship.CallerMethodName` is gone: a relation finds its own name;
+  - an own `IDrivers` needs `IsLimited_`, `Rebind_` and `ParseTime_`.
 
 ## 5. Verify
 

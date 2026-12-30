@@ -127,16 +127,31 @@ type BelongsToMorphRelation[T IRepository] struct {
 	localKey        string // Local key in foreign table
 	foreignKey      string // foreign key, e.g. table user has company_id, then company_id is the foreignKey
 	morph           string
-	relation        ISystemFields
 	relations       func(relationName string) IRepository
 	relationToEntiy IRepository
-	callerMeethod   string
+	callerMeethod   callerMethod
 	loadError       error // why the last Load or LoadMany failed
 }
 
+// Attach makes the model belong to parent, which must be one of the relation's
+// models. It isn't written before the model is saved.
 func (belong *BelongsToMorphRelation[T]) Attach(parent IRepository) error {
-	belong.relation.SetValue(belong.morph+"_type", parent.GetName())
-	belong.relation.SetValue(belong.morph+"_id", parent.PrimaryKey())
+	if belong.relations(parent.GetName()) == nil {
+		return fmt.Errorf("db: Attach: %q is not one of the models %s can belong to", parent.GetName(), belong.morph)
+	}
+	key, err := parentKey(parent, belong.localKey)
+	if err != nil {
+		return err
+	}
+	child := belong.relationToEntiy
+	if err := errors.Join(child.SetValue(belong.morph+"_type", parent.GetName()), child.SetValue(belong.morph+"_id", key)); err != nil {
+		return err
+	}
+	if item, ok := parent.(T); ok {
+		child.SetRelationshipHolder(belong.callerMeethod.name(), item)
+	} else {
+		child.SetRelationshipHolder(belong.callerMeethod.name(), nil)
+	}
 	return nil
 }
 
@@ -164,19 +179,22 @@ func (belong *BelongsToMorphRelation[T]) Load() {
 	belong.loadError = nil
 	ForeignTypeValue, _ := parent.Value(belong.morph + "_type")
 	ForeignTypeId, _ := parent.Value(belong.morph + "_id")
-	ForeignTypeName, ok := ForeignTypeValue.(string)
-	if !ok {
-		return // NULL: the model belongs to nothing
+	ForeignTypeName, _ := ForeignTypeValue.(string)
+	modeltemplate := belong.relations(ForeignTypeName)
+	if modeltemplate == nil || ForeignTypeId == nil {
+		// The type is NULL, which is read as "", or isn't one of the relation's
+		// models: there is nothing to load.
+		parent.SetRelationshipHolder(belong.callerMeethod.name(), nil)
+		return
 	}
-	modeltemplate := belong.relations(ForeignTypeName).CopySelf()
 	query := modeltemplate.WhereNonGeneric(belong.localKey, ForeignTypeId)
 	var model = query.FirstNonGeneric()
 	belong.loadError = query.Err()
-	parent.SetRelationshipHolder(belong.callerMeethod, model)
+	parent.SetRelationshipHolder(belong.callerMeethod.name(), model)
 }
 
 func (belong *BelongsToMorphRelation[T]) Item() T {
-	if relation := belong.relationToEntiy.GetRelationshipHolder(belong.callerMeethod); len(relation) > 0 {
+	if relation := belong.relationToEntiy.GetRelationshipHolder(belong.callerMeethod.name()); len(relation) > 0 {
 		return relation[0].(T)
 	} else {
 		value, _ := belong.relationToEntiy.Value("entryable_type")
@@ -220,14 +238,6 @@ func (belong *BelongsToMorphRelation[T]) LoadMany(parents []ISystemFields, relat
 	}
 }
 
-func (belong *BelongsToMorphRelation[T]) getMorphTypeAndId(parent ISystemFields) (string, string) {
-	ForeignTypeName_, _ := parent.Value(belong.morph + "_type")
-	ForeignTypeId_, _ := parent.Value(belong.morph + "_id")
-	ForeignTypeName := fmt.Sprint(ForeignTypeName_)
-	ForeignTypeId := fmt.Sprint(ForeignTypeId_)
-	return ForeignTypeName, ForeignTypeId
-}
-
 func (belong *BelongsToMorphRelation[T]) getForeignKeyMap(parents []ISystemFields) (map[string][]any, map[string][]ISystemFields) {
 
 	// section 1. Create a map key: ForeignType_id, value: array of ids for this type.
@@ -259,10 +269,16 @@ func (belong *BelongsToMorphRelation[T]) getForeignKeyMap(parents []ISystemField
 	var ModelKeys = map[string][]ISystemFields{}
 
 	for _, parent := range parents {
-		ForeignTypeName, ForeignTypeId := belong.getMorphTypeAndId(parent)
-		ForeignKeysMap[ForeignTypeName] = append(ForeignKeysMap[ForeignTypeName], ForeignTypeId)
-
-		var ModelKey string = ForeignTypeName + "_" + ForeignTypeId
+		typeName, _ := parent.Value(belong.morph + "_type")
+		id, _ := parent.Value(belong.morph + "_id")
+		if typeName == nil || id == nil {
+			continue
+		}
+		ForeignTypeName := fmt.Sprint(typeName)
+		ModelKey := ForeignTypeName + "_" + fmt.Sprint(id)
+		if ModelKeys[ModelKey] == nil {
+			ForeignKeysMap[ForeignTypeName] = append(ForeignKeysMap[ForeignTypeName], id)
+		}
 		ModelKeys[ModelKey] = append(ModelKeys[ModelKey], parent)
 	}
 
@@ -283,7 +299,7 @@ func NewBelongsToMorph[T IRepository](delegateAble string, relations []T, relati
 		localKey:        "id",
 		morph:           delegateAble,
 		relations:       GetRelation,
-		callerMeethod:   CallerMethodName(),
+		callerMeethod:   callerMethodOf(relationToEntiy),
 		relationToEntiy: relationToEntiy,
 	}
 }

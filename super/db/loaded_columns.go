@@ -23,7 +23,7 @@ import (
 //
 //   - NULL is read as the property's zero value ("" or 0). It stays NULL until
 //     the property is changed.
-//   - A value a cast couldn't read leaves the property as it was. Update
+//   - A value that couldn't be read leaves the property as it was. Update
 //     returns an error until the property is changed.
 //
 // When the model can't know what the row holds, the column is written:

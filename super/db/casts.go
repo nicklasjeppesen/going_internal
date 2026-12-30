@@ -98,6 +98,11 @@ func Nullable[T ~string | ~int | ~int64 | ~float64 | ~bool | time.Time](field **
 	return nullableCast[T]{field}
 }
 
+func (cast nullableCast[T]) holdsTime() bool {
+	_, ok := any(cast.field).(**time.Time)
+	return ok
+}
+
 func (cast nullableCast[T]) ToDatabase() (any, error) {
 	if *cast.field == nil {
 		return nil, nil

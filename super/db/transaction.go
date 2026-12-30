@@ -4,13 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/nicklasjeppesen/going_internal/super/constants"
 	drivers "github.com/nicklasjeppesen/going_internal/super/db/drivers"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
-	"github.com/nicklasjeppesen/going_internal/super/util"
 )
 
 // Transactions through the context.
@@ -155,21 +151,7 @@ func Pool() *sql.DB {
 // style: unchanged for SQLite, $1, $2, … for Postgres. A ? inside a quoted
 // string in the query is not supported.
 func Rebind(query string) string {
-	if util.GetEnv(constants.DB_CONNECTION, "") != "Postgres" {
-		return query
-	}
-
-	var out strings.Builder
-	n := 0
-	for _, r := range query {
-		if r == '?' {
-			n++
-			out.WriteString("$" + strconv.Itoa(n))
-			continue
-		}
-		out.WriteRune(r)
-	}
-	return out.String()
+	return drivers.DefaultDBConnection(context.Background()).Driver.Rebind_(query)
 }
 
 // ctxTx is the transaction in ctx when it was begun on pool, so a model only

@@ -47,6 +47,80 @@ func TestPostgresPort(t *testing.T) {
 	}
 }
 
+func TestPostgresPasswordIsQuoted(t *testing.T) {
+	t.Setenv("DB_HOST", "db")
+	t.Setenv("DB_PORT", "")
+	t.Setenv("DB_USER", "user")
+	t.Setenv("DB_DATABASE", "app")
+	for password, want := range map[string]string{
+		"":              "",
+		"p=$#ss":        "p=$#ss",
+		"two words":     `'two words'`,
+		`it's`:          `'it\'s'`,
+		`back\slash`:    `'back\\slash'`,
+		`'quoted here'`: `'quoted here'`,
+	} {
+		t.Setenv("DB_PASS", password)
+		if got := CreatePostgressDB(context.Background()).ConnectionString; got != "host=db user=user password="+want+" dbname=app sslmode=disable" {
+			t.Errorf("DB_PASS=%q: %q", password, got)
+		}
+	}
+}
+
+func TestRebind(t *testing.T) {
+	const query = "SELECT id FROM users WHERE name = ? AND age > ?"
+	postgres := CreatePostgresDBCustom(context.Background(), "unused").Driver
+	for _, test := range []struct {
+		driver      types.IDrivers
+		query, want string
+	}{
+		{CreateSQLiteCustom(context.Background(), "unused").Driver, query, query},
+		{postgres, query, "SELECT id FROM users WHERE name = $1 AND age > $2"},
+		{postgres, "SELECT id FROM users WHERE tags ? $1", "SELECT id FROM users WHERE tags ? $1"},
+	} {
+		if got := test.driver.Rebind_(test.query); got != test.want {
+			t.Errorf("%T: %q, want %q", test.driver, got, test.want)
+		}
+	}
+}
+
+func TestParseTime(t *testing.T) {
+	sqlite := CreateSQLiteCustom(context.Background(), "unused").Driver
+	postgres := CreatePostgresDBCustom(context.Background(), "unused").Driver
+	both := []types.IDrivers{sqlite, postgres}
+	second := time.Date(2026, 7, 1, 13, 14, 15, 0, time.UTC)
+	for _, test := range []struct {
+		drivers []types.IDrivers
+		text    string
+		want    time.Time
+	}{
+		{both, "2026-07-01 13:14:15", second},
+		{both, "2026-07-01T13:14:15", second},
+		{both, "2026-07-01 13:14:15Z", second},
+		{both, "2026-07-01T13:14:15Z", second},
+		{both, "2026-07-01 15:14:15+02:00", second},
+		{both, "2026-07-01T15:14:15.5+02:00", second.Add(time.Second / 2)},
+		{both, "2026-07-01 13:14:15.123456", second.Add(123456 * time.Microsecond)},
+		{both, "2026-07-01 13:14", second.Add(-15 * time.Second)},
+		{both, "2026-07-01T13:14", second.Add(-15 * time.Second)},
+		{both, "2026-07-01", time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)},
+		{[]types.IDrivers{postgres}, "2026-07-01 15:14:15.5+02", second.Add(time.Second / 2)},
+	} {
+		for _, driver := range test.drivers {
+			if got, err := driver.ParseTime_(test.text); err != nil || !got.Equal(test.want) {
+				t.Errorf("%T: %q = %v, %v", driver, test.text, got, err)
+			}
+		}
+	}
+	for _, driver := range both {
+		for _, text := range []string{"", "yesterday", "2026-13-01"} {
+			if got, err := driver.ParseTime_(text); err == nil {
+				t.Errorf("%T: %q = %v, want an error", driver, text, got)
+			}
+		}
+	}
+}
+
 // argumentRecorder keeps the arguments of the last statement.
 type argumentRecorder struct {
 	types.DBTX

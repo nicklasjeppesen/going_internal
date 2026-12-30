@@ -137,8 +137,9 @@ type migrator struct {
 }
 
 // migrate opens a migrator on database and hands it to run. createTable makes
-// the migrations table when it is missing.
-func migrate(ctx context.Context, database *sql.DB, createTable, folder string, run func(*migrator) error) error {
+// the migrations table when it is missing. lock, when there is one, keeps others
+// from migrating at the same time.
+func migrate(ctx context.Context, database *sql.DB, createTable, folder string, lock func(context.Context, *sql.Conn) (unlock func(), err error), run func(*migrator) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -147,6 +148,13 @@ func migrate(ctx context.Context, database *sql.DB, createTable, folder string, 
 		return fmt.Errorf("connect to the database: %w", err)
 	}
 	defer connection.Close()
+	if lock != nil {
+		unlock, err := lock(ctx, connection)
+		if err != nil {
+			return fmt.Errorf("lock the migrations: %w", err)
+		}
+		defer unlock()
+	}
 	if _, err := connection.ExecContext(ctx, createTable); err != nil {
 		return fmt.Errorf("create the migrations table: %w", err)
 	}

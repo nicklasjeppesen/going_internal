@@ -298,3 +298,20 @@ func TestMissingFolderIsAnError(t *testing.T) {
 	project := newProject(t)
 	project.wantError(project.driver().Migrate(filepath.Join(project.folder, "nope")), "nope")
 }
+
+func TestMigrateUsesTheDriversOwnDatabase(t *testing.T) {
+	project := newProject(t)
+	project.table("1_other.sql", "other")
+	path := filepath.Join(t.TempDir(), "other.db")
+	driver := drivers.CreateSQLiteCustom(context.Background(), path).Driver
+	if err := driver.Migrate(project.folder); err != nil {
+		t.Fatal(err)
+	}
+	if statuses, err := driver.Clone().MigrationStatus(project.folder); err != nil || len(statuses) != 1 || !statuses[0].Ran {
+		t.Errorf("status = %v, %v", statuses, err)
+	}
+	var tables int
+	if err := project.database.QueryRow("SELECT COUNT(*) FROM sqlite_master").Scan(&tables); err != nil || tables != 0 {
+		t.Errorf("DB_PATH got %d tables, %v", tables, err)
+	}
+}

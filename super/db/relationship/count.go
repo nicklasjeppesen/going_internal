@@ -2,7 +2,9 @@ package relationship
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/nicklasjeppesen/going_internal/super/collections"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
 )
 
@@ -14,15 +16,42 @@ import (
 // or the model gives them (int64 from the database, int in a model, …).
 func countKey(value any) string { return fmt.Sprint(value) }
 
-// localValues are the parents' values of localKey, without empty ones.
+// localValues are the parents' different values of localKey, without empty ones.
 func localValues(parents []ISystemFields, localKey string) []any {
 	values := make([]any, 0, len(parents))
+	seen := make(map[string]bool, len(parents))
 	for _, parent := range parents {
-		if value, _ := parent.Value(localKey); value != nil {
+		value, _ := parent.Value(localKey)
+		if key := countKey(value); value != nil && !seen[key] {
+			seen[key] = true
 			values = append(values, value)
 		}
 	}
 	return values
+}
+
+// byValue are the models by their value of column (a countKey), without those
+// that have none.
+func byValue[T ISystemFields](models []T, column string) map[string][]T {
+	out := make(map[string][]T, len(models))
+	for _, model := range models {
+		if value, _ := model.Value(column); value != nil {
+			out[countKey(value)] = append(out[countKey(value)], model)
+		}
+	}
+	return out
+}
+
+// setMany gives each parent the related rows whose foreignKey is its localKey.
+// Parents without any get nothing.
+func setMany[T ISystemFields](parents []ISystemFields, localKey, relationkey string, related []T, foreignKey string) {
+	rows := byValue(related, foreignKey)
+	for _, parent := range parents {
+		value, _ := parent.Value(localKey)
+		if found := rows[countKey(value)]; value != nil && len(found) > 0 {
+			parent.SetRelationshipHolder(relationkey, collections.Collection[T](slices.Clone(found)))
+		}
+	}
 }
 
 // setCounts gives each parent its count from counts (keyed by countKey of its

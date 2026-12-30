@@ -39,13 +39,18 @@ func (dbsys *SystemFields) RelationsToJson() map[string]any {
 	return util.MapToJson(dbsys.RelationshipsHolder)
 }
 
+// SetRelationshipHolder sets what the relation key has loaded. It replaces what
+// was there, so loading a relation again shows the rows as they are now; nil
+// forgets it.
 func (dbsys *SystemFields) SetRelationshipHolder(key string, value any) {
+	if value == nil {
+		delete(dbsys.RelationshipsHolder, key)
+		return
+	}
 	if dbsys.RelationshipsHolder == nil {
 		dbsys.RelationshipsHolder = map[string][]any{}
 	}
-	currentVal := dbsys.RelationshipsHolder[key]
-	currentVal = append(currentVal, value)
-	dbsys.RelationshipsHolder[key] = currentVal
+	dbsys.RelationshipsHolder[key] = []any{value}
 }
 
 func (dbsys *SystemFields) GetRelationshipHolder(key string) []any {
@@ -93,7 +98,7 @@ func (dbsys *SystemFields) PrimaryKeyName() string {
 // system column. It builds only that one holder instead of the full maps.
 func (dbsys *SystemFields) checkValue(key string) (types.ValueHolder, error) {
 	if _, ok := dbsys.Columns[key]; ok {
-		return f(dbsys.mapping(key)), nil
+		return dbsys.valueHolder(dbsys.mapping(key)), nil
 	}
 	if val, ok := dbsys.systemHolder(key); ok {
 		return val, nil
@@ -125,17 +130,29 @@ func (dbsys *SystemFields) Values() map[string]types.ValueHolder {
 
 }
 
-// Check if a given value
+// SetValue sets the property of the column key, converting value to its type.
+// It is an error when there is no such column or value doesn't fit.
 func (dbsys *SystemFields) SetValue(key string, value any) error {
-	if cast, ok := dbsys.mapping(key).(Cast); ok {
-		return cast.FromDatabase(value)
+	if _, ok := dbsys.Columns[key]; ok {
+		return dbsys.setProperty(dbsys.mapping(key), value)
 	}
-	if val, err := dbsys.checkValue(key); err == nil {
-		val.Setter(value)
-		return nil
-	} else {
-		return err
+	if property := dbsys.systemProperty(key); property != nil {
+		return dbsys.setProperty(property, value)
 	}
+	return errors.New("key does not exists")
+}
+
+// systemProperty points at the property of a system column.
+func (dbsys *SystemFields) systemProperty(key string) any {
+	switch key {
+	case "id":
+		return &dbsys.Id
+	case "created_at":
+		return &dbsys.Created_at
+	case "updated_at":
+		return &dbsys.Updated_at
+	}
+	return nil
 }
 
 // Check if a given value
@@ -226,11 +243,11 @@ func (dbsys *SystemFields) systemHolder(key string) (types.ValueHolder, bool) {
 			} else {
 				return dbsys.Id
 			}
-		}, Setter: func(val any) { dbsys.Id = val.(int64) }}, true
+		}, Setter: dbsys.valueHolder(&dbsys.Id).Setter}, true
 	case "created_at":
-		return types.ValueHolder{Getter: func() any { return dbsys.Created_at }, Setter: func(val any) { dbsys.Created_at = val.(time.Time) }}, true
+		return types.ValueHolder{Getter: func() any { return dbsys.Created_at }, Setter: dbsys.valueHolder(&dbsys.Created_at).Setter}, true
 	case "updated_at":
-		return types.ValueHolder{Getter: func() any { return dbsys.Updated_at }, Setter: func(val any) { dbsys.Updated_at = val.(time.Time) }}, true
+		return types.ValueHolder{Getter: func() any { return dbsys.Updated_at }, Setter: dbsys.valueHolder(&dbsys.Updated_at).Setter}, true
 	case "pivots":
 		return types.ValueHolder{Getter: func() any { return dbsys.Pivots }, SetterMap: func(key string, value any) {
 			if dbsys.Pivots == nil {
@@ -296,33 +313,28 @@ func (dbsys *SystemFields) SetDBConnection(creator types.DBCreator) {
 	dbsys.dbCreator = creator
 }
 
-// Add Value from a DB select to the model. The error names the columns a cast
-// couldn't read; the rest of the row is loaded.
+// Add Value from a DB select to the model. The error names the columns that
+// couldn't be read; the rest of the row is loaded.
 func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []any) error {
 	if len(values) == 0 {
 		return nil
 	}
-	// Build the mappers once per row, not once per column.
-	columns := dbsys.DBSetUp().ValueHolder
 	storedColumns := make(map[string]storedColumn, len(keys))
 	var readErrors []error
 	for index, key := range keys {
 		var value = *(values[index].(*any))
-		var readError error
-		if cast, ok := dbsys.mapping(key).(Cast); ok {
-			if readError = cast.FromDatabase(value); readError != nil {
-				readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, readError))
-			}
-		} else if value != nil {
-			columns[key].Setter(value)
+		readError := dbsys.setProperty(dbsys.mapping(key), value)
+		if readError != nil {
+			readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, readError))
 		}
 		if stored, ok := dbsys.storedAs(key, value, readError); ok {
 			storedColumns[key] = stored
 		}
 	}
-	system := dbsys.SystemMapper().ValueHolder
 	for index, key := range syskeys {
-		system[key].Setter(*(values[len(keys)+index].(*any)))
+		if err := dbsys.setProperty(dbsys.systemProperty(key), *(values[len(keys)+index].(*any))); err != nil {
+			readErrors = append(readErrors, fmt.Errorf("read %s.%s: %w", dbsys.Table, key, err))
+		}
 	}
 	dbsys.storedRow = &storedRow{id: dbsys.PrimaryKey(), columns: storedColumns}
 	return errors.Join(readErrors...)
@@ -332,14 +344,14 @@ func (dbsys *SystemFields) AddDBVal(keys []string, syskeys []string, values []an
 func (dbsys *SystemFields) DBSetUp() types.DBMapper {
 	var DBMapper = map[string]types.ValueHolder{}
 	for columnName := range dbsys.Columns {
-		DBMapper[columnName] = f(dbsys.mapping(columnName))
+		DBMapper[columnName] = dbsys.valueHolder(dbsys.mapping(columnName))
 	}
 	return types.DBMapper{ValueHolder: DBMapper}
 }
 
 // Responsible for creating a Valueholder,
 // Valueholder gives a getter and a setter to a struct value
-func f(ptr any) types.ValueHolder {
+func (dbsys *SystemFields) valueHolder(ptr any) types.ValueHolder {
 	return types.ValueHolder{
 		Getter: func() any {
 			switch p := ptr.(type) {
@@ -365,36 +377,80 @@ func f(ptr any) types.ValueHolder {
 			}
 		},
 		Setter: func(val any) {
-			switch p := ptr.(type) {
-			case Cast:
-				if err := p.FromDatabase(val); err != nil {
-					panic(fmt.Sprintf("db: %v", err))
-				}
-			case *string:
-				*p = val.(string)
-			case *int64:
-				*p = val.(int64)
-			case *int:
-				panic("use int64 instead of int for DB fields, to avoid overflow")
-			case *float64:
-				*p = val.(float64)
-			case *bool:
-				converted, err := toBool(val)
-				if err != nil {
-					panic(fmt.Sprintf("db: %v", err))
-				}
-				*p = converted
-			case *time.Time:
-				converted, err := toTime(val)
-				if err != nil {
-					panic(fmt.Sprintf("db: %v", err))
-				}
-				*p = converted
-			default:
-				// Skipping the value would lose it: the next Update would
-				// overwrite the column with the property's zero value.
-				panic(fmt.Sprintf("db: a column can't be read into a %T, use string, int64, float64, bool or time.Time, or a cast such as JSON or Nullable", ptr))
+			if err := dbsys.setProperty(ptr, val); err != nil {
+				panic(fmt.Sprintf("db: %v", err))
 			}
 		},
 	}
+}
+
+// setProperty sets the property that ptr points at, or is a cast of, from a
+// database value. NULL is the property's zero value. The property is left alone
+// when the value can't be converted to its type.
+func (dbsys *SystemFields) setProperty(ptr any, value any) error {
+	if holdsTime(ptr) {
+		var err error
+		if value, err = dbsys.timeOf(value); err != nil {
+			return err
+		}
+	}
+	switch property := ptr.(type) {
+	case Cast:
+		return property.FromDatabase(value)
+	case *string:
+		return assignOrZero(property, value)
+	case *int64:
+		return assignOrZero(property, value)
+	case *float64:
+		return assignOrZero(property, value)
+	case *bool:
+		return assignOrZero(property, value)
+	case *time.Time:
+		return assignOrZero(property, value)
+	case *int:
+		if value == nil {
+			*property = 0
+			return nil
+		}
+		panic("use int64 instead of int for DB fields, to avoid overflow")
+	default:
+		if value == nil {
+			return nil
+		}
+		// Skipping the value would lose it: the next Update would
+		// overwrite the column with the property's zero value.
+		panic(fmt.Sprintf("db: a column can't be read into a %T, use string, int64, float64, bool or time.Time, or a cast such as JSON or Nullable", ptr))
+	}
+}
+
+// timeField is a cast of a time.Time.
+type timeField interface{ holdsTime() bool }
+
+func holdsTime(ptr any) bool {
+	if cast, ok := ptr.(timeField); ok {
+		return cast.holdsTime()
+	}
+	_, ok := ptr.(*time.Time)
+	return ok
+}
+
+// timeOf is a value read for a time. A column declared as text holds the time as
+// text, and how it is written there is up to the database, so its driver reads
+// it.
+func (dbsys *SystemFields) timeOf(value any) (any, error) {
+	if bytes, ok := value.([]byte); ok {
+		value = string(bytes)
+	}
+	if text, ok := value.(string); ok && dbsys.dbCreator.Driver != nil {
+		return dbsys.dbCreator.Driver.ParseTime_(text)
+	}
+	return value, nil
+}
+
+func assignOrZero[T any](property *T, value any) error {
+	if value == nil {
+		*property = *new(T)
+		return nil
+	}
+	return assign(property, value)
 }

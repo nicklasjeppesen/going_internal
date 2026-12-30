@@ -12,7 +12,7 @@ type HasManyMorphRelation[T IDB[T]] struct {
 	relation        ISystemFields
 	morph           string
 	relationToEntiy IRepository
-	callerMeethod   string
+	callerMeethod   callerMethod
 }
 
 // ex. company have comments,
@@ -80,61 +80,29 @@ func (belong *HasManyMorphRelation[T]) Load() {
 	}
 	response := belong.Holder.Where(foreignName, belong.relationToEntiy.GetName()).
 		Where(foreIgnId, localKeyValue).Get()
-	belong.relationToEntiy.SetRelationshipHolder(belong.callerMeethod, response)
+	belong.relationToEntiy.SetRelationshipHolder(belong.callerMeethod.name(), response)
 }
 
 func (belong *HasManyMorphRelation[T]) Items() collections.Collection[T] {
-	if relation := belong.relationToEntiy.GetRelationshipHolder(belong.callerMeethod); len(relation) > 0 {
+	if relation := belong.relationToEntiy.GetRelationshipHolder(belong.callerMeethod.name()); len(relation) > 0 {
 		results := relation[0].(collections.Collection[T])
 		return results
 	}
 	return nil
 }
 
-// Strategy: build a list and a map of the local ids,
-// where the ids and the values themselves live in a map.
-// Once the values have been fetched with Get, they are looped over and attached to the local values that way.
-// Running time: O(N * 2)
+// LoadMany is Load for many parents, with one query.
 func (belong *HasManyMorphRelation[T]) LoadMany(parents []ISystemFields, relationkey string) {
 	belong.setparent(parents[0]) // Setting Foreign key
-
-	var localIds = make([]any, len(parents))                      // List of company id's
-	var localHolder = make(map[any][]ISystemFields, len(parents)) // key = company id, value: companies
-
-	for index, parent := range parents {
-		var localId, _ = parent.Value(belong.localKey)
-		localIds[index] = localId
-		localHolder[localId] = append(localHolder[localId], parent)
+	ids := localValues(parents, belong.localKey)
+	if len(ids) == 0 {
+		return
 	}
-
-	foreignName := belong.morph + "_type"
-	foreIgnId := belong.morph + "_id"
-
-	var relationships = belong.Holder.
-		Where(foreignName, parents[0].GetName()).
-		WhereIn(foreIgnId, localIds).Get() // users
-
-	var resultsSet = map[any]collections.Collection[T]{}
-	for _, user := range relationships {
-		var relation_id, _ = user.Value(foreIgnId) // User primary id
-		if relation_id == nil {
-			continue
-		}
-
-		if _relations, ok := localHolder[relation_id]; ok {
-			for _, _relation := range _relations {
-				tmp := resultsSet[_relation.PrimaryKey()]
-				tmp = tmp.Add(user)
-				resultsSet[_relation.PrimaryKey()] = tmp
-
-			}
-		}
-	}
-	for _, parent := range parents {
-		if result, ok := resultsSet[parent.PrimaryKey()]; ok {
-			parent.SetRelationshipHolder(relationkey, result)
-		}
-	}
+	foreignKey := belong.morph + "_id"
+	related := belong.Holder.
+		Where(belong.morph+"_type", parents[0].GetName()).
+		WhereIn(foreignKey, ids).Get()
+	setMany(parents, belong.localKey, relationkey, related, foreignKey)
 }
 
 func NewHasManyMorph[T IDB[T]](holder T, relationToEntiy IRepository) *HasManyMorphRelation[T] {
@@ -143,6 +111,6 @@ func NewHasManyMorph[T IDB[T]](holder T, relationToEntiy IRepository) *HasManyMo
 		localKey:        "id",
 		morph:           holder.GetName() + "able",
 		relationToEntiy: relationToEntiy,
-		callerMeethod:   CallerMethodName(),
+		callerMeethod:   callerMethodOf(relationToEntiy),
 	}
 }

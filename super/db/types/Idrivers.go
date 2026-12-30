@@ -2,6 +2,7 @@ package types
 
 import (
 	"database/sql"
+	"time"
 )
 
 // The Concret SQL connection driver,
@@ -23,6 +24,7 @@ type IDrivers interface {
 	OrderByDesc_(column string)
 	Limit_(max int)
 	OffSet_(int)
+	IsLimited_() bool // the query has a condition or a limit, so it isn't about the whole table
 	LockForUpdate_()
 	SharedLock_()
 
@@ -45,6 +47,14 @@ type IDrivers interface {
 	Count_(_db DBTX) (int64, error)
 	Exists_(_db DBTX) (bool, error)
 	CountBy_(_db DBTX, column string) (map[any]int64, error) // column value → rows
+
+	// Rebind_ is a raw query with its ? placeholders written as the database wants
+	// them.
+	Rebind_(query string) string
+
+	// ParseTime_ reads a time from a column declared as text, in the ways the
+	// database writes one. A text without a time zone is in UTC.
+	ParseTime_(text string) (time.Time, error)
 
 	// support functions
 	CreateMigrationTable() string

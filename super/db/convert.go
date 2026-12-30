@@ -4,10 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
-
-	"github.com/mattn/go-sqlite3"
 )
 
 // toBool converts a database value to a bool. SQLite has no boolean type: a
@@ -22,41 +19,21 @@ func toBool(value any) (bool, error) {
 	return false, fmt.Errorf("can't read a %T column into a bool", value)
 }
 
-// toTime converts a database value to a time. SQLite has no time type: a column
-// declared TIMESTAMP, DATETIME or DATE is read as a time, one declared TEXT as
-// the text the time was stored as.
-func toTime(value any) (time.Time, error) {
-	switch v := value.(type) {
-	case time.Time:
-		return v, nil
-	case string:
-		text := strings.TrimSuffix(v, "Z")
-		for _, format := range sqlite3.SQLiteTimestampFormats {
-			if parsed, err := time.ParseInLocation(format, text, time.UTC); err == nil {
-				return parsed, nil
-			}
-		}
-		return time.Time{}, fmt.Errorf("can't read %q into a time.Time", v)
-	}
-	return time.Time{}, fmt.Errorf("can't read a %T column into a time.Time", value)
-}
-
 // assign sets *target, which may be of a named type such as Status, from a
 // database value. Postgres hands the types it has no Go type for, such as its
-// own enums and NUMERIC, over as bytes.
+// own enums and NUMERIC, over as bytes. A time stored as text has been made a
+// time.Time by the driver before it gets here (see SystemFields.setProperty).
 func assign[T any](target *T, value any) error {
 	if bytes, ok := value.([]byte); ok {
 		value = string(bytes)
 	}
 	reflected := reflect.ValueOf(target).Elem()
 
-	if moment, ok := any(target).(*time.Time); ok {
-		converted, err := toTime(value)
-		if err != nil {
-			return err
+	if property, ok := any(target).(*time.Time); ok {
+		if moment, ok := value.(time.Time); ok {
+			*property = moment
+			return nil
 		}
-		*moment = converted
-		return nil
 	}
 
 	switch reflected.Kind() {

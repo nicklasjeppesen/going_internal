@@ -36,7 +36,8 @@ column to a field. Relations use the aliases in `models/db/modelbase.go` (`Belon
 An app whose `go.mod` names an older Going has none of this: upgrade it first (`upgrading-going`).
 
 - `string`, `int64`, `float64`, `bool` and `time.Time` fields map with just `&row.Field`. Any other type needs a cast
-  in `columns()`, and panics on read without one:
+  in `columns()`, and panics on read without one. PostgreSQL's `NUMERIC` goes in a `float64` and `UUID` in a `string`
+  (from v0.1.29):
 
   ```go
   "status":     Enum(&post.Status, StatusDraft, StatusPublished), // type Status string, or int/int64
@@ -50,7 +51,7 @@ An app whose `go.mod` names an older Going has none of this: upgrade it first (`
 - `JSON`: a nil slice, map or pointer is written as NULL, so set an empty one when the column is `NOT NULL`.
 - `Nullable` only when "no value" differs from `''`/`0` (`closed_at`, an optional foreign key). A plain field reads
   NULL as its zero value, and `Update()` keeps it NULL until the field is changed.
-- **Times are UTC on PostgreSQL** (from v0.1.21), both what Going writes and `DEFAULT CURRENT_TIMESTAMP`. Show them with
+- **Times are UTC** (on PostgreSQL from v0.1.21, on SQLite from v0.1.29), both what Going writes and `DEFAULT CURRENT_TIMESTAMP`. Show them with
   `.In(location)`. A `DATE` column gets the date in UTC, so make dates in UTC
   (`time.Date(year, month, day, 0, 0, 0, 0, time.UTC)`), never from a local midnight. Raw SQL isn't converted: pass
   `moment.UTC()`.
@@ -198,20 +199,25 @@ func (user *User) BeforeSave(ctx context.Context) error {
 - **Column names and operators are checked** (from v0.1.23): `OrderBy("name DESC")` and `OrderBy("RANDOM()")` fail the
   query. Write `OrderByDesc("name")`, and other expressions as raw SQL in `infrastructure`.
 - A field's type has to match its column: a `TIMESTAMP` column needs a `time.Time` and a `BOOLEAN` one a `bool`, or
-  reading the row panics. `Update()` sets `updated_at`. There is no cast for `[]byte`/BLOB.
+  the field is empty, with the reason in the log and in `Err()` (before v0.1.29 it panicked). `Update()` sets `updated_at`. There is no cast for `[]byte`/BLOB.
 - **A failed read looks like "not found"**: `First()` logs the SQL error and gives the empty row, `Get()` an empty
   list. `Err()` tells them apart: `row.Err()` after `First()`, and `query.Err()` after `query.Get()` or
   `query.Paginate(…)` (keep the query in a variable). It covers `With`/`WithCount` and unreadable casts too. Writes
   (`Save`, `Update`, `Delete`) return their error; check it.
 - `DB_CONNECTION` is `sqlite` or `Postgres` with a capital P; `postgres` panics.
-- `Delete()` on a query that isn't a loaded row deletes everything it matches, and the whole table without conditions:
-  check `IsEmpty()` before `row.Delete()`.
-- `row.Select(query)` takes no parameters and gives maps: don't use it.
+- `Delete()` on a query that isn't a loaded row deletes everything it matches: check `IsEmpty()` before `row.Delete()`.
+  Without conditions it is an error (from v0.1.29; before, it emptied the table), also as
+  `post.Author().Item().Delete()` when the relation wasn't loaded with `With`. To empty a table, give a condition every
+  row matches: `Where("id", ">", 0)`.
+- `Select(query, values…)` gives maps, and belongs in `infrastructure` like other raw SQL.
 - `WhereIn` with an empty list matches no rows.
 - `GetName()` singularizes by stripping `s`/`es` (`files` → `fil`, `notes` → `not`). Morph relations build column
   names from it, so set `SystemFields.Name` in `DB()` when the table name doesn't singularize cleanly.
-- `BelongsToMorph` + `With(...)` + `First()` panics on an empty or unknown `*_type`; `Get()` just gives a nil
-  `Item()`. Keep morph type columns `NOT NULL` with a `CHECK`, and use `Get()` for lists.
+- `BelongsToMorph` gives a nil `Item()` for an empty or unknown `*_type`. Keep morph type columns `NOT NULL` with a
+  `CHECK`.
+- `Attach` on `BelongsTo` and `BelongsToMorph` (from v0.1.29) only sets the foreign key: `Update()` or `Save()` writes
+  it. On `BelongsToMany` it writes the pivot row at once, with the pivot's own columns as
+  `Attach(map[any]PivotData{id: {"role": "owner"}})` (`PivotData` is in Going's `db/relationship`).
 - `With("Name")` calls the model method with exactly that name by reflection. A misspelt one gives an error in `Err()`
   and in the log.
-- `SetRelationshipHolder` appends; `GetCtx` panics on a row built without `DB()` (check `ParentDB != nil`).
+- `SetRelationshipHolder` replaces what was loaded; `GetCtx` panics on a row built without `DB()` (check `ParentDB != nil`).

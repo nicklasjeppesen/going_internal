@@ -92,13 +92,5 @@ func (q *QueryModifiers[T, R]) Apply(query T) T {
 		}
 	}
 
-	for _, o := range q.orderBys {
-		if o.desc {
-			query = query.OrderByDesc(o.column)
-		} else {
-			query = query.OrderBy(o.column)
-		}
-	}
-
 	return query
 }

@@ -3,13 +3,17 @@ package drivers
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"log/slog"
+	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	types "github.com/nicklasjeppesen/going_internal/super/db/types"
 	"github.com/nicklasjeppesen/going_internal/super/logging"
@@ -36,10 +40,14 @@ type statement struct {
 	lockClause  string
 	groupStarts []int // where in Conditions the groups being written begin
 
-	placeholder      string        // what a parameter's number is written after
-	parameterValue   func(any) any // what a value is sent as, or nil for the value itself
-	offSetNeedsLimit bool          // the database has no OFFSET without LIMIT
-	statementError   error         // why the query can't be sent
+	placeholder      string // what a parameter's number is written after
+	offSetNeedsLimit bool   // the database has no OFFSET without LIMIT
+	statementError   error  // why the query can't be sent
+
+	// longList is a condition for a WhereIn with too many values for a parameter
+	// each: what comes after the column, with %s for the one parameter, and what
+	// that parameter is.
+	longList func(values any) (condition string, parameter any)
 }
 
 // ─── Names ───────────────────────────────────────────────────────────────────
@@ -89,10 +97,7 @@ func (statement *statement) checkColumns(columns []string) error {
 
 // parameter adds value to the parameters and returns what stands for it.
 func (statement *statement) parameter(value any) string {
-	if statement.parameterValue != nil {
-		value = statement.parameterValue(value)
-	}
-	statement.Params = append(statement.Params, value)
+	statement.Params = append(statement.Params, inUTC(value))
 	return statement.placeholder + strconv.Itoa(len(statement.Params))
 }
 
@@ -149,11 +154,64 @@ func (statement *statement) whereIn(column string, values []any) {
 		statement.and("1 = 0")
 		return
 	}
+	if list, ok := sameType(values); ok && len(values) > maxListParameters {
+		condition, parameter := statement.longList(list)
+		statement.and(column + " " + fmt.Sprintf(condition, statement.parameter(parameter)))
+		return
+	}
 	parameters := make([]string, len(values))
 	for index, value := range values {
 		parameters[index] = statement.parameter(value)
 	}
 	statement.and(column + " IN (" + strings.Join(parameters, ", ") + ")")
+}
+
+// maxListParameters is how many values a WhereIn sends as parameters of their
+// own. A statement can have 32766 of them on SQLite and 65535 on Postgres, and
+// With has one per row it loads the relation for, so a longer list is sent as
+// one parameter.
+const maxListParameters = 1000
+
+// sameType is values as an []int64, []float64 or []string. NULLs are left out,
+// since IN never matches them. ok is false when the values are of other types,
+// or of different ones.
+func sameType(values []any) (list any, ok bool) {
+	var numbers []int64
+	var decimals []float64
+	var texts []string
+	for _, value := range values {
+		if value == nil {
+			continue
+		}
+		if _, convertsItself := value.(driver.Valuer); convertsItself {
+			return nil, false
+		}
+		switch reflected := reflect.ValueOf(value); reflected.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			numbers = append(numbers, reflected.Int())
+		case reflect.Float64:
+			if math.IsNaN(reflected.Float()) || math.IsInf(reflected.Float(), 0) {
+				return nil, false
+			}
+			decimals = append(decimals, reflected.Float())
+		case reflect.String:
+			if !utf8.ValidString(reflected.String()) {
+				return nil, false
+			}
+			texts = append(texts, reflected.String())
+		default:
+			return nil, false
+		}
+	}
+	switch {
+	case decimals == nil && texts == nil:
+		return numbers, true
+	case numbers == nil && texts == nil:
+		return decimals, true
+	case numbers == nil && decimals == nil:
+		return texts, true
+	}
+	return nil, false
 }
 
 func (statement *statement) whereNull(column, condition string) {
@@ -223,6 +281,56 @@ func (statement *statement) Limit_(max int) {
 
 func (statement *statement) OffSet_(max int) {
 	statement.withOffSet, statement.offSet = true, max
+}
+
+// IsLimited_ is true when the query has a condition or a limit of its own. A
+// rejected query counts as limited: it is never sent.
+func (statement *statement) IsLimited_() bool {
+	return len(statement.Conditions) > 0 || statement.withLimit || statement.withOffSet || statement.statementError != nil
+}
+
+// ─── Times ───────────────────────────────────────────────────────────────────
+
+// Times are in UTC, both the ones Going sends (InUTC) and the ones the database
+// makes, such as DEFAULT CURRENT_TIMESTAMP (on Postgres see postgresDSN).
+//
+// SQLite keeps a time as text and compares it as text: "10:30+01:00" comes after
+// "09:45", although it is before it. A Postgres TIMESTAMP has no time zone: the
+// clock's time is stored as it is, and read back as UTC.
+
+// inUTC is value, with a time moved to UTC. It is the same moment.
+func inUTC(value any) any {
+	switch moment := value.(type) {
+	case time.Time:
+		return moment.UTC()
+	case *time.Time:
+		if moment != nil {
+			return moment.UTC()
+		}
+	case sql.NullTime:
+		moment.Time = moment.Time.UTC()
+		return moment
+	}
+	return value
+}
+
+// InUTC is values with their times moved to UTC.
+func InUTC(values []any) []any {
+	converted := make([]any, len(values))
+	for index, value := range values {
+		converted[index] = inUTC(value)
+	}
+	return converted
+}
+
+// parseTime reads text with the first of formats that fits it.
+func parseTime(text string, formats []string) (time.Time, error) {
+	for _, format := range formats {
+		if parsed, err := time.ParseInLocation(format, text, time.UTC); err == nil {
+			return parsed, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("can't read %q into a time.Time", text)
 }
 
 // ─── SQL ─────────────────────────────────────────────────────────────────────

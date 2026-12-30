@@ -24,11 +24,12 @@ type Page[T any] struct {
 	HasNext bool // there is at least one more row
 }
 
-// Paginate fetches page page (1 if page < 1) with perPage rows. One extra row
+// Paginate fetches page page (1 if page < 1) with perPage rows (1 if
+// perPage < 1, so a number from the request can't break it). One extra row
 // is fetched so HasNext is correct, even when the last page is completely full.
 // Set the ordering (OrderBy) before Paginate.
 func (parent *ParentDB[T]) Paginate(page, perPage int) Page[T] {
-	page = max(page, 1)
+	page, perPage = max(page, 1), max(perPage, 1)
 	parent.Limit(perPage + 1)
 	parent.OffSet((page - 1) * perPage)
 	items := parent.Get()
@@ -90,6 +91,7 @@ func (parent *ParentDB[T]) After(column string, cursor int64, size int) CursorPa
 }
 
 func (parent *ParentDB[T]) cursorPage(column string, size int) CursorPage[T] {
+	size = max(size, 1)
 	parent.Limit(size + 1)
 	items := parent.Get()
 

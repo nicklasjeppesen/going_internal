@@ -1,8 +1,6 @@
 package relationship
 
 import (
-	"fmt"
-
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
 )
 
@@ -12,7 +10,7 @@ type HasOneRelation[T IDB[T]] struct {
 	foreignKey      string // foreign key, e.g. table user has company_id, then company_id is the foreignKey
 	relation        ISystemFields
 	relationToEntiy IRepository
-	callerMeethod   string
+	callerMeethod   callerMethod
 	QueryModifiers[T, *HasOneRelation[T]]
 }
 
@@ -58,11 +56,11 @@ func (belong *HasOneRelation[T]) setparent(relation ISystemFields) {
 }
 
 func (belong *HasOneRelation[T]) GetName() string {
-	return belong.GetName()
+	return belong.Holder.GetName()
 }
 
 func (belong *HasOneRelation[T]) Item() T {
-	if relation := belong.relationToEntiy.GetRelationshipHolder(belong.callerMeethod); relation != nil {
+	if relation := belong.relationToEntiy.GetRelationshipHolder(belong.callerMeethod.name()); relation != nil {
 		if len(relation) == 0 {
 			return belong.Holder
 		}
@@ -88,35 +86,23 @@ func (belong *HasOneRelation[T]) Load() {
 	query = belong.Apply(query)
 	first := query.First()
 
-	belong.relationToEntiy.SetRelationshipHolder(belong.callerMeethod, first)
+	belong.relationToEntiy.SetRelationshipHolder(belong.callerMeethod.name(), first)
 
 }
 
-// Strategy: build a list and a map of the local ids,
-// where the ids and the values themselves live in a map.
-// Once the values have been fetched with Get, they are looped over and attached to the local values that way.
-// Running time: O(N * 2)
+// LoadMany is Load for many parents, with one query. A parent with several rows
+// gets the first one, in the relation's order.
 func (belong *HasOneRelation[T]) LoadMany(parents []ISystemFields, relationkey string) {
 	belong.setparent(parents[0])
-	var localIds = make([]any, len(parents)) // list of foreign values
-	var localHolder = make(map[string]ISystemFields, len(parents))
-	for index, parent := range parents {
-		var localId, _ = parent.Value(belong.localKey)
-		localIds[index] = fmt.Sprint(localId)
-		localHolder[fmt.Sprint(localId)] = parent
+	ids := localValues(parents, belong.localKey)
+	if len(ids) == 0 {
+		return
 	}
-	query := belong.Holder.WhereIn(belong.foreignKey, localIds)
-	query = belong.Apply(query)
-	var relationships = query.Get()
-	for _, user := range relationships {
-		var relation_id, _ = user.Value(belong.foreignKey)
-		if relation_id == nil {
-			continue
-		}
-
-		var _relation, ok = localHolder[fmt.Sprint(relation_id)]
-		if ok {
-			_relation.SetRelationshipHolder(relationkey, user)
+	rows := byValue(belong.Apply(belong.Holder.WhereIn(belong.foreignKey, ids)).Get(), belong.foreignKey)
+	for _, parent := range parents {
+		value, _ := parent.Value(belong.localKey)
+		if found := rows[countKey(value)]; value != nil && len(found) > 0 {
+			parent.SetRelationshipHolder(relationkey, found[0])
 		}
 	}
 }
@@ -126,7 +112,7 @@ func NewHasOne[T IDB[T]](holder T, relationToEntiy IRepository) *HasOneRelation[
 		Holder:          holder,
 		localKey:        "id",
 		relationToEntiy: relationToEntiy,
-		callerMeethod:   CallerMethodName(),
+		callerMeethod:   callerMethodOf(relationToEntiy),
 	}
 	hasOne.newQueryModifiers(hasOne)
 	return hasOne

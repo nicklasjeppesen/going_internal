@@ -15,7 +15,7 @@ import (
 	"github.com/nicklasjeppesen/going_internal/super/logging"
 	"github.com/nicklasjeppesen/going_internal/super/util"
 
-	_ "github.com/lib/pq" // registers the driver, also for the art CLI
+	"github.com/lib/pq" // also registers the driver, for the art CLI too
 )
 
 // Postgress driver
@@ -28,7 +28,12 @@ type PostgresDB struct {
 }
 
 func newPostgresDB(ctx context.Context, connectionString string) *PostgresDB {
-	return &PostgresDB{ctx: ctx, connectionString: connectionString, statement: statement{placeholder: "$", parameterValue: inUTC}}
+	return &PostgresDB{ctx: ctx, connectionString: connectionString, statement: statement{placeholder: "$", longList: postgresList}}
+}
+
+// postgresList is a list as an array, which gets the column's type.
+func postgresList(values any) (string, any) {
+	return "= ANY(%s)", pq.Array(values)
 }
 
 func CreatePostgresDBCustom(ctx context.Context, ConnectionString string) types.DBCreator {
@@ -43,7 +48,7 @@ func CreatePostgressDB(ctx context.Context) types.DBCreator {
 	var user = util.GetEnv(constants.DB_USER, "")
 	var password = util.GetEnv(constants.DB_PASS, "")
 	var dbname = util.GetEnv(constants.DB_DATABASE, "")
-	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=disable", host, user, password, dbname)
+	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=disable", host, quoted(user), quoted(password), quoted(dbname))
 	if port := util.GetEnv(constants.DB_PORT, ""); port != "" {
 		// First, so it doesn't replace a port written in DB_HOST ("db port=5433"),
 		// which was the way to choose one when DB_PORT wasn't read.
@@ -55,6 +60,17 @@ func CreatePostgressDB(ctx context.Context) types.DBCreator {
 	}
 }
 
+// quoted is a value in a connection string, in quotes when it needs them: a
+// password with a space would end at the space. One that is written with quotes
+// in the env file already is left as it is.
+func quoted(value string) string {
+	isQuoted := len(value) > 1 && strings.HasPrefix(value, "'") && strings.HasSuffix(value, "'")
+	if isQuoted || !strings.ContainsAny(value, " \t\n\r\v\f'\\") {
+		return value
+	}
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
+}
+
 func (parent *PostgresDB) Clone() types.IDrivers {
 	return newPostgresDB(parent.ctx, parent.connectionString)
 }
@@ -63,11 +79,6 @@ func (parent *PostgresDB) Clone() types.IDrivers {
 func (parent *PostgresDB) Open(connectionString string) *sql.DB {
 	return sharedPool("postgres", postgresDSN(connectionString))
 }
-
-// Times are in UTC, both the ones Going sends (inUTC) and the ones Postgres
-// makes, such as DEFAULT now() (postgresDSN). A TIMESTAMP column has no time
-// zone: Postgres stores the clock's time as it is and drops the zone, and it is
-// read back as UTC. Local times would be an hour or more off.
 
 // postgresDSN makes the connection's time zone UTC, unless the connection
 // string chooses one.
@@ -84,28 +95,42 @@ func postgresDSN(connectionString string) string {
 	return strings.TrimSpace(connectionString + " timezone=UTC")
 }
 
-// inUTC is value, with a time moved to UTC. It is the same moment.
-func inUTC(value any) any {
-	switch moment := value.(type) {
-	case time.Time:
-		return moment.UTC()
-	case *time.Time:
-		if moment != nil {
-			return moment.UTC()
-		}
-	case sql.NullTime:
-		moment.Time = moment.Time.UTC()
-		return moment
+// Rebind_ turns the ? placeholders of query into $1, $2, …. A query that has $1
+// already is left as it is: a ? in it is an operator.
+func (parent *PostgresDB) Rebind_(query string) string {
+	if strings.Contains(query, "$1") {
+		return query
 	}
-	return value
+	var rebound strings.Builder
+	number := 0
+	for _, character := range query {
+		if character == '?' {
+			number++
+			rebound.WriteString("$" + strconv.Itoa(number))
+			continue
+		}
+		rebound.WriteRune(character)
+	}
+	return rebound.String()
 }
 
-func allInUTC(values []any) []any {
-	converted := make([]any, len(values))
-	for index, value := range values {
-		converted[index] = inUTC(value)
-	}
-	return converted
+// postgresTimes are how a time is written in a TEXT column: by Postgres itself,
+// whose time zones can be only hours (+00), and in ISO 8601.
+var postgresTimes = []string{
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02T15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999Z07",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04",
+	"2006-01-02T15:04",
+	"2006-01-02",
+}
+
+// ParseTime_ reads a time from a TEXT column. Those in a TIMESTAMP column are
+// read as times by the pq package.
+func (parent *PostgresDB) ParseTime_(text string) (time.Time, error) {
+	return parseTime(text, postgresTimes)
 }
 
 // Actions
@@ -166,7 +191,7 @@ func (parent *PostgresDB) Save_(_db types.DBTX, columns []string, values []any, 
 	}
 
 	table := parent.table
-	values = allInUTC(values)
+	values = InUTC(values)
 
 	var placeholders = make([]string, len(values))
 
@@ -318,5 +343,36 @@ func (parent *PostgresDB) MigrationStatus(folder string) ([]types.MigrationStatu
 
 func (parent *PostgresDB) withMigrator(folder string, run func(*migrator) error) error {
 	database := parent.Open(parent.connectionString) // shared pool, not closed
-	return migrate(parent.ctx, database, parent.CreateMigrationTable(), folder, run)
+	return migrate(parent.ctx, database, parent.CreateMigrationTable(), folder, lockMigrations, run)
+}
+
+// migrationLock is the number of the lock that the one who migrates holds.
+const migrationLock = 7031415926
+
+// lockMigrations waits until nobody else migrates the database, such as another
+// server that is being deployed at the same time, and returns what unlocks it.
+//
+// It asks again and again instead of waiting in the database: a statement that
+// waits there would stop a CREATE INDEX CONCURRENTLY in the other's migration,
+// and then they would wait for each other.
+func lockMigrations(ctx context.Context, connection *sql.Conn) (unlock func(), err error) {
+	for isWaiting := false; ; isWaiting = true {
+		var isLocked bool
+		if err := connection.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", migrationLock).Scan(&isLocked); err != nil {
+			return nil, err
+		}
+		if isLocked {
+			return func() {
+				_, _ = connection.ExecContext(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock($1)", migrationLock)
+			}, nil
+		}
+		if !isWaiting {
+			fmt.Println("Waiting for another migration to finish")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }

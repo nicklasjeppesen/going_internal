@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nicklasjeppesen/going_internal/super/db/internal/model"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
 )
 
@@ -102,19 +103,82 @@ func PivotTableName(a, b string) string {
 	return a + "_" + b
 }
 
-// Get the name of the caller method, used to get the relationship name
-func CallerMethodName() string {
-	pc, _, _, ok := runtime.Caller(3)
-	if !ok {
-		return ""
-	}
-	fn := runtime.FuncForPC(pc)
-	if fn == nil {
-		return ""
-	}
+// callerMethod is the relation method that made a relation. What the relation
+// loads is kept under the method's name, and Items and Item find it there again.
+//
+//	func (project *Project) Tasks() *HasManyRelation[*Task]  { return project.HasMany(…) }
+//	func (project *Project) Urgent() *HasManyRelation[*Task] { return project.Tasks().Where("urgent", 1) }
+//
+// Urgent is built on Tasks, but is a relation of its own. So these are the
+// functions of all the relation methods that were running, the innermost first:
+// Tasks and Urgent.
+type callerMethod []string
 
-	// e.g.: "main.(*User).Company"
-	full := fn.Name()
-	parts := strings.Split(full, ".")
-	return parts[len(parts)-1]
+// callerMethodOf finds the relation method that is making a relation for parent.
+// Call it from New….
+func callerMethodOf(parent any) callerMethod {
+	frames := callersFrom(4) // after Callers, callersFrom, callerMethodOf and New…
+	frame, more := frames.Next()
+	for more && strings.Contains(frame.Function, "/super/db.(*ActiveRecord[") {
+		frame, more = frames.Next()
+	}
+	caller := callerMethod{frame.Function}
+
+	modelType := model.Type(parent)
+	for more && modelType != nil {
+		frame, more = frames.Next()
+		if !isRelationMethod(modelType, frame.Function) {
+			break
+		}
+		caller = append(caller, frame.Function)
+	}
+	return caller
+}
+
+// name is the outermost method that has returned the relation. One that is still
+// running hasn't: it is only reading the relation, to make its own.
+//
+//	func (project *Project) Rest() *HasManyRelation[*Task] {
+//		tasks := project.Tasks().Items() // these are Tasks, not Rest
+//		return project.HasMany(…).Where("id", ">", tasks[0].Id)
+//	}
+func (caller callerMethod) name() string {
+	outermost := len(caller) - 1
+	if outermost > 0 {
+		running := map[string]int{}
+		for frames, more := callersFrom(4), true; more; {
+			var frame runtime.Frame
+			frame, more = frames.Next()
+			running[frame.Function]++
+		}
+		for outermost > 0 && running[caller[outermost]] > 0 {
+			running[caller[outermost]]--
+			outermost--
+		}
+	}
+	return methodName(caller[outermost])
+}
+
+// callersFrom is the call stack without its skip innermost functions.
+func callersFrom(skip int) *runtime.Frames {
+	callers := make([]uintptr, 32)
+	return runtime.CallersFrames(callers[:runtime.Callers(skip, callers)])
+}
+
+// methodName is "Company" for "main.(*User).Company".
+func methodName(function string) string {
+	return function[strings.LastIndex(function, ".")+1:]
+}
+
+// isRelationMethod is true when function is a method of modelType that takes nothing
+// and returns a relation. A method of the same name on something else, such as a
+// request handler, isn't one.
+func isRelationMethod(modelType reflect.Type, function string) bool {
+	method, ok := modelType.MethodByName(methodName(function))
+	if !ok || method.Type.NumIn() != 1 || method.Type.NumOut() != 1 || !method.Type.Out(0).Implements(reflect.TypeFor[Loader]()) {
+		return false
+	}
+	symbol := runtime.FuncForPC(method.Func.Pointer())
+	withoutPointer := strings.NewReplacer("(*", "", ")", "")
+	return symbol != nil && withoutPointer.Replace(symbol.Name()) == withoutPointer.Replace(function)
 }

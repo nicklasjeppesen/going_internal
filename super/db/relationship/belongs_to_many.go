@@ -2,8 +2,10 @@ package relationship
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/nicklasjeppesen/going_internal/super/collections"
+	"github.com/nicklasjeppesen/going_internal/super/db/internal/model"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
 )
 
@@ -14,7 +16,7 @@ type BelongsToManyRelation[T IDBConnection[T]] struct {
 	foreignKey    string // ForeignKey, e.g. table user has company_id, then company_id is the foreignKey
 	pivotsColumns []string
 	relation      IRepository
-	callerMethod  string
+	callerMethod  callerMethod
 
 	QueryModifiers[T, *BelongsToManyRelation[T]]
 	wherePivots   []whereCondition // filter on pivot table
@@ -33,6 +35,8 @@ func (belong *BelongsToManyRelation[T]) WherePivotIn(column string, values []any
 	return belong
 }
 
+// OrderByPivot orders the related rows by a column of the pivot table. It
+// decides over the relation's OrderBy.
 func (belong *BelongsToManyRelation[T]) OrderByPivot(column string) *BelongsToManyRelation[T] {
 	belong.orderByPivots = append(belong.orderByPivots, orderCondition{column: column, desc: false})
 	return belong
@@ -73,7 +77,7 @@ func (belong *BelongsToManyRelation[T]) GetName() string {
 }
 
 func (belong *BelongsToManyRelation[T]) Items() collections.Collection[T] {
-	if relation := belong.relation.GetRelationshipHolder(belong.callerMethod); len(relation) != 0 {
+	if relation := belong.relation.GetRelationshipHolder(belong.callerMethod.name()); len(relation) != 0 {
 		if collec, err := relation[0].(collections.Collection[T]); err == true {
 			return collec
 		}
@@ -90,11 +94,12 @@ func (belong *BelongsToManyRelation[T]) Load() {
 
 	var pivotsmap = belong.getPivotMap([]any{belong.relation.PrimaryKey()})
 	if len(pivotsmap) == 0 {
+		belong.relation.SetRelationshipHolder(belong.callerMethod.name(), nil) // there may have been some the last time
 		return
 	}
 
-	var relationsObjects = belong.getRelations(pivotsmap)[belong.relation.PrimaryKey()]
-	belong.relation.SetRelationshipHolder(belong.callerMethod, relationsObjects)
+	var relationsObjects = belong.getRelations(pivotsmap)[countKey(belong.relation.PrimaryKey())]
+	belong.relation.SetRelationshipHolder(belong.callerMethod.name(), relationsObjects)
 }
 
 // relationHolder: define the object with belongs to many relationships
@@ -116,7 +121,7 @@ func (belong *BelongsToManyRelation[T]) LoadMany(relationee []ISystemFields, rel
 
 	// set each relation to its relationee's relationship holder
 	for _, parent := range relationee {
-		if result, ok := Relations[parent.PrimaryKey()]; ok {
+		if result, ok := Relations[countKey(parent.PrimaryKey())]; ok {
 			parent.SetRelationshipHolder(relationkey, result)
 		}
 	}
@@ -198,67 +203,102 @@ func (belong *BelongsToManyRelation[T]) createPivotMap(results [][]any) []map[st
 
 }
 
-func (belong *BelongsToManyRelation[T]) getRelations(pivots []map[string]any) map[any]collections.Collection[T] {
-	relationsIds := make([]any, len(pivots))
-	var relationMap = make(map[any][]map[string]any, len(pivots))
-
-	for index, pivot := range pivots {
-		var foreignValue = pivot[belong.foreignKey]
-		relationsIds[index] = foreignValue
-		relationMap[foreignValue] = append(relationMap[foreignValue], pivot)
+// getRelations are the related rows of each parent, by the countKey of the
+// parent's id.
+func (belong *BelongsToManyRelation[T]) getRelations(pivots []map[string]any) map[string]collections.Collection[T] {
+	relatedIds := make([]any, 0, len(pivots))
+	pivotsOf := make(map[string][]map[string]any, len(pivots)) // by the related row's id
+	for _, pivot := range pivots {
+		related := pivot[belong.foreignKey]
+		if related == nil {
+			continue
+		}
+		key := countKey(related)
+		if pivotsOf[key] == nil {
+			relatedIds = append(relatedIds, related)
+		}
+		pivotsOf[key] = append(pivotsOf[key], pivot)
 	}
 
-	query := belong.Holder.WhereIn(belong.Holder.PrimaryKeyName(), relationsIds)
+	query := belong.Holder.WhereIn(belong.Holder.PrimaryKeyName(), relatedIds)
 	query = belong.QueryModifiers.Apply(query)
+	rows := query.Get()
 
-	// Step 3: get the relationships value, and track bag all the values, and set the relationship holder.
-	var resultsSet = map[any]collections.Collection[T]{}
-	var relationObjects = query.Get()
-	for _, relation := range relationObjects { // chats
-
-		var relationshipHolderIds = relationMap[relation.PrimaryKey()]
-		for _, relationshipHolderId := range relationshipHolderIds { // for users
-
-			for _, pivotColumn := range belong.pivotsColumns {
-				relation.SetPivotsValue(pivotColumn, relationshipHolderId[pivotColumn])
+	out := map[string]collections.Collection[T]{}
+	isUsed := map[string]bool{}
+	add := func(row T, pivot map[string]any) {
+		if len(belong.pivotsColumns) > 0 {
+			// The pivot values belong to this parent, so a row that several
+			// parents have can't be the same model.
+			if key := countKey(row.PrimaryKey()); isUsed[key] {
+				row = model.CopyRow(row).(T)
+			} else {
+				isUsed[key] = true
 			}
+			for _, column := range belong.pivotsColumns {
+				row.SetPivotsValue(column, pivot[column])
+			}
+		}
+		parent := countKey(pivot[belong.localKey])
+		out[parent] = out[parent].Add(row)
+	}
 
-			var localkey = relationshipHolderId[belong.localKey]
-			tmp := resultsSet[localkey]
-			tmp = tmp.Add(relation)
-			resultsSet[localkey] = tmp
+	if len(belong.orderByPivots) == 0 {
+		for _, row := range rows {
+			for _, pivot := range pivotsOf[countKey(row.PrimaryKey())] {
+				add(row, pivot)
+			}
+		}
+		return out
+	}
 
+	// The pivot rows are in the order that was asked for.
+	position := make(map[string]int, len(rows))
+	for index, row := range rows {
+		position[countKey(row.PrimaryKey())] = index
+	}
+	for _, pivot := range pivots {
+		if index, ok := position[countKey(pivot[belong.foreignKey])]; ok {
+			add(rows[index], pivot)
 		}
 	}
-	return resultsSet
+	return out
 }
 
+// PivotData is values for the pivot table's own columns.
 type PivotData map[string]any
 
-// Takes two types of inputs:
-// First: single type of foreigns id, like (1,2,3,4)
-// second: a Map of Id's and pivot values map[string]PivotData
+// Attach relates the parent to one or more rows, by their ids. Give a map to
+// write the pivot table's own columns too:
+//
+//	todo.Assignees().Attach(3, 7)
+//	todo.Assignees().Attach(map[any]PivotData{3: {"role": "owner"}, 7: {"role": "viewer"}})
+//
+// The error is about every one that wasn't attached; the others are.
 func (belong *BelongsToManyRelation[T]) Attach(args ...any) error {
-	var err error
-	for _, arg := range args {
-		switch v := arg.(type) {
-
-		case string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-			if attachErr := belong.attach(map[any]map[string]any{v: nil}); attachErr != nil {
-				err = attachErr
-			}
-
-		case PivotData:
-			err = errors.New("Not allowed type, missing foregeign id")
-
-		case map[any]PivotData:
-			belong.Attach(v)
-
-		default:
-			err = errors.New("Uknown type")
+	var attachErrors []error
+	attach := func(id any, pivot map[string]any) {
+		if err := belong.attach(map[any]map[string]any{id: pivot}); err != nil {
+			attachErrors = append(attachErrors, err)
 		}
 	}
-	return err
+	for _, arg := range args {
+		switch value := arg.(type) {
+		case string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+			attach(value, nil)
+		case map[any]PivotData:
+			for id, pivot := range value {
+				attach(id, pivot)
+			}
+		case map[any]map[string]any:
+			for id, pivot := range value {
+				attach(id, pivot)
+			}
+		default:
+			attachErrors = append(attachErrors, fmt.Errorf("db: Attach takes ids or a map[any]PivotData, not a %T", arg))
+		}
+	}
+	return errors.Join(attachErrors...)
 }
 
 // Saving relationships.
@@ -343,7 +383,7 @@ func NewBelongsToMany[T IDBConnection[T]](current T, relationToEntiy IRepository
 	var relation = BelongsToManyRelation[T]{
 		Holder:       current,
 		relation:     relationToEntiy,
-		callerMethod: CallerMethodName(),
+		callerMethod: callerMethodOf(relationToEntiy),
 	}
 
 	// Create basis object
