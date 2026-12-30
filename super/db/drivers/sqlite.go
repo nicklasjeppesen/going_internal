@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nicklasjeppesen/going_internal/super/constants"
@@ -55,7 +57,24 @@ func (parent *SQLite) Clone() types.IDrivers {
 
 // Open returns the shared connection pool for the database. Do not Close it.
 func (parent *SQLite) Open(connectionString string) *sql.DB {
-	return sharedPool("sqlite3", sqliteDSN(connectionString))
+	dsn, known := sqliteDSNs.Load(connectionString)
+	if !known {
+		dsn, _ = sqliteDSNs.LoadOrStore(connectionString, sqliteDSN(connectionString))
+	}
+	return sharedPool("sqlite3", dsn.(string))
+}
+
+var sqliteDSNs sync.Map // connection string → sqliteDSN of it, since every query opens the pool
+
+// CURRENT_TIMESTAMP writes "2006-01-02 15:04:05". The driver finds the format of
+// a time by trying one after the other, and each miss makes an error, so that
+// one comes right after the first. The first must stay: times are written in it.
+func init() {
+	const currentTimestamp = "2006-01-02 15:04:05"
+	formats := slices.DeleteFunc(slices.Clone(sqlite3.SQLiteTimestampFormats), func(format string) bool {
+		return format == currentTimestamp
+	})
+	sqlite3.SQLiteTimestampFormats = slices.Insert(formats, 1, currentTimestamp)
 }
 
 // sqliteDefaults are added to the connection string unless it sets them
@@ -66,12 +85,22 @@ func (parent *SQLite) Open(connectionString string) *sql.DB {
 //   - busy_timeout makes a writer wait up to 5 seconds for the write lock.
 //   - txlock=immediate takes the write lock when a transaction begins, so two
 //     transactions can't deadlock while upgrading from reading to writing.
+//   - mutex=no leaves out the locking around every value that is read. It is for
+//     several threads on one connection, and database/sql gives a connection to
+//     one at a time.
+//
+// _stmt_cache_size, which keeps statements prepared, is left out on purpose. They
+// fill the memory SQLite sets aside for a connection, and then every other
+// statement waits for one lock that all connections share. A small app with few
+// queries is some 10 % faster with it, but one with many different queries is
+// several times slower.
 var sqliteDefaults = []struct {
 	key, alias, value string
 }{
 	{"_journal_mode", "_journal", "WAL"},
 	{"_busy_timeout", "_timeout", "5000"},
 	{"_txlock", "", "immediate"},
+	{"_mutex", "", "no"},
 }
 
 // sqliteDSN adds sqliteDefaults to a connection string. In-memory databases
@@ -119,35 +148,76 @@ func (parent *SQLite) ParseTime_(text string) (time.Time, error) {
 // Actions
 
 func (parent *SQLite) Get_(_db types.DBTX, columns []string) [][]any {
+	if parent.readsTimesAsText(columns) {
+		if rows, ok := parent.getRows(_db, timesAsText(columns), true); ok {
+			return rows
+		}
+		otherTimes.Store(sqliteQuery{parent.path, parent.table}, struct{}{})
+	}
+	rows, _ := parent.getRows(_db, columns, false)
+	return rows
+}
+
+func (parent *SQLite) readsTimesAsText(columns []string) bool {
+	if !endsWithSystemColumns(columns) || strings.Contains(parent.path, "_loc=") { // the driver moves the times to that zone
+		return false
+	}
+	_, other := otherTimes.Load(sqliteQuery{parent.path, parent.table})
+	return !other
+}
+
+// getRows is Get_. ok is false when the times are read as text and one of them
+// isn't one that can be read; then nothing is.
+func (parent *SQLite) getRows(_db types.DBTX, columns []string, timesAsText bool) (_ [][]any, ok bool) {
 	parent.readError = parent.statementError
 	if parent.statementError != nil {
-		return nil
+		return nil, true
 	}
 
 	var query = parent.selectSQL(columns)
 	defer logging.Query(parent.ctx, time.Now(), query)
 
-	rows, err := _db.QueryContext(parent.ctx, query, parent.Params...)
+	read, _db, ctx, err := startReading(parent.ctx, _db, parent.path, query)
+	defer read.close()
+	var mylist [][]any
+	var rows *sql.Rows
+	if err == nil {
+		readable, direct := true, false
+		direct, err = read.direct(len(columns), parent.Params, func(values []any) bool {
+			readable = !timesAsText || parent.readSystemTimes(values)
+			mylist = append(mylist, values)
+			return readable
+		})
+		if direct && err == nil {
+			return mylist, readable
+		}
+		if !direct {
+			rows, err = _db.QueryContext(ctx, query, parent.Params...)
+		}
+	}
 	if err != nil {
 		slog.ErrorContext(parent.ctx, "query failed", "error", err, "sql", query)
 		parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
-		return nil
+		return nil, true
 	}
 	defer rows.Close()
 
-	var mylist [][]any
-
 	for rows.Next() {
-
-		values := make([]any, len(columns))
-		for i := range values {
-			values[i] = new(any) // create addressable placeholder
+		if err := read.row(); err != nil {
+			slog.ErrorContext(parent.ctx, "reading rows failed", "error", err, "sql", query)
+			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
+			return nil, true
 		}
+
+		values := scanTargets(len(columns))
 
 		if err := rows.Scan(values[:]...); err != nil {
 			slog.ErrorContext(parent.ctx, "reading a row failed", "error", err, "sql", query)
 			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
-			return nil
+			return nil, true
+		}
+		if timesAsText && !parent.readSystemTimes(values) {
+			return nil, false
 		}
 		mylist = append(mylist, values)
 	}
@@ -156,11 +226,10 @@ func (parent *SQLite) Get_(_db types.DBTX, columns []string) [][]any {
 	if err := rows.Err(); err != nil {
 		slog.ErrorContext(parent.ctx, "reading rows failed", "error", err, "sql", query)
 		parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
-		return nil
+		return nil, true
 	}
 
-	return mylist
-
+	return mylist, true
 }
 
 // ReadError_ is why the last Get_ or First_ failed, or nil.
@@ -188,6 +257,11 @@ func (parent *SQLite) Save_(_db types.DBTX, columns []string, values []any, retu
 	)
 
 	defer logging.Query(parent.ctx, time.Now(), query)
+	done, err := TakeTurn(parent.ctx, _db)
+	if err != nil {
+		return nil, fmt.Errorf("insert into %s: %w", parent.table, err)
+	}
+	defer done()
 	if len(returningValues) == 0 {
 		// Without RETURNING, use Exec instead of QueryRow
 		if _, err := _db.ExecContext(parent.ctx, query, values...); err != nil {
@@ -219,33 +293,47 @@ func returning(returningValues []string) string {
 // first
 
 func (parent *SQLite) First_(_db types.DBTX, columns []string) []any {
+	if parent.readsTimesAsText(columns) {
+		if values, ok := parent.firstRow(_db, timesAsText(columns), true); ok {
+			return values
+		}
+		otherTimes.Store(sqliteQuery{parent.path, parent.table}, struct{}{})
+	}
+	values, _ := parent.firstRow(_db, columns, false)
+	return values
+}
+
+// firstRow is First_. ok is as for getRows.
+func (parent *SQLite) firstRow(_db types.DBTX, columns []string, timesAsText bool) (_ []any, ok bool) {
 	parent.readError = parent.statementError
 	if parent.statementError != nil {
-		return nil
+		return nil, true
 	}
 
 	// Run SELECT query
 	var query = parent.firstSQL(columns)
 	defer logging.Query(parent.ctx, time.Now(), query)
 
-	row := _db.QueryRowContext(parent.ctx, query, parent.Params...)
-	values := make([]any, len(columns))
-
-	for i := range values {
-		values[i] = new(any) // create addressable placeholder
+	values := scanTargets(len(columns))
+	read, _db, ctx, err := startReading(parent.ctx, _db, parent.path, query)
+	defer read.close()
+	if err == nil {
+		err = _db.QueryRowContext(ctx, query, parent.Params...).Scan(values...)
 	}
-
-	if err := row.Scan(values[:]...); err != nil {
+	if err != nil {
 		// No rows is a normal result (First returns the empty model); only
 		// real errors are logged and kept.
 		if !errors.Is(err, sql.ErrNoRows) {
 			slog.ErrorContext(parent.ctx, "query failed", "error", err, "sql", query)
 			parent.readError = fmt.Errorf("select from %s: %w", parent.table, err)
 		}
-		return nil
+		return nil, true
 	}
 
-	return values
+	if timesAsText && !parent.readSystemTimes(values) {
+		return nil, false
+	}
+	return values, true
 }
 
 // Update_ writes columns to the rows the query matches. It is an error that wraps
@@ -268,6 +356,11 @@ func (parent *SQLite) Delete_(_db types.DBTX, id any) error {
 	}
 	query := parent.deleteSQL()
 	defer logging.Query(parent.ctx, time.Now(), query)
+	done, err := TakeTurn(parent.ctx, _db)
+	if err != nil {
+		return fmt.Errorf("delete from %s: %w", parent.table, err)
+	}
+	defer done()
 	if _, err := _db.ExecContext(parent.ctx, query, parent.Params...); err != nil {
 		return fmt.Errorf("delete from %s: %w", parent.table, err)
 	}

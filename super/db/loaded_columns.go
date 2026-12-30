@@ -6,8 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -37,7 +37,27 @@ import (
 type storedRow struct {
 	mutex   sync.Mutex
 	id      any
-	columns map[string]storedColumn
+	columns storedColumns
+
+	// Most columns are read into a property of the type they have. Then what the
+	// property was written as is the value from the database, so nothing is made
+	// for them: bit n of asRead is set when keys[n] is such a column, with values[n].
+	asRead uint64
+	keys   []string // shared by the rows of the query
+	values []any    // pointers to an any, as AddDBVal gets them
+}
+
+// storedColumns is a list and not a map: one is made for every row that is
+// read, and a table has few columns.
+type storedColumns []namedColumn
+
+type namedColumn struct {
+	name string
+	storedColumn
+}
+
+func (columns storedColumns) index(name string) int {
+	return slices.IndexFunc(columns, func(column namedColumn) bool { return column.name == name })
 }
 
 // storedColumn is one column of it. A column that is missing isn't known.
@@ -58,8 +78,13 @@ func (row *storedRow) column(name string) (storedColumn, bool) {
 	}
 	row.mutex.Lock()
 	defer row.mutex.Unlock()
-	stored, known := row.columns[name]
-	return stored, known
+	if index := row.columns.index(name); index >= 0 {
+		return row.columns[index].storedColumn, true
+	}
+	if index := slices.Index(row.keys, name); index >= 0 && index < 64 && row.asRead&(1<<index) != 0 {
+		return storedColumn{property: writtenValue{value: *(row.values[index].(*any))}}, true
+	}
+	return storedColumn{}, false
 }
 
 // writtenValue is what a property is written as, or why it can't be.
@@ -225,21 +250,26 @@ func (dbsys *SystemFields) rowIsKnown() bool {
 // written in a transaction, that it may.
 func (dbsys *SystemFields) wrote(columns []string, values []any, connection types.DBTX) {
 	if !dbsys.rowIsKnown() {
-		dbsys.storedRow = &storedRow{id: dbsys.PrimaryKey(), columns: map[string]storedColumn{}}
+		dbsys.storedRow = &storedRow{id: dbsys.PrimaryKey(), columns: storedColumns{}}
 	}
 	_, committed := connection.(*sql.DB)
 
-	written := map[string]storedColumn{}
+	var written storedColumns
 	for index, column := range columns {
 		if stored, ok := dbsys.storedAs(column, values[index], nil); ok && committed {
-			written[column] = stored
+			written = append(written, namedColumn{column, stored})
 		}
 	}
 	row := dbsys.storedRow
 	row.mutex.Lock()
 	defer row.mutex.Unlock()
-	for _, column := range columns {
-		delete(row.columns, column)
+	row.columns = slices.DeleteFunc(row.columns, func(stored namedColumn) bool {
+		return slices.Contains(columns, stored.name)
+	})
+	row.columns = append(row.columns, written...)
+	for index, key := range row.keys {
+		if index < 64 && slices.Contains(columns, key) {
+			row.asRead &^= 1 << index
+		}
 	}
-	maps.Copy(row.columns, written)
 }

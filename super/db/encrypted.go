@@ -224,7 +224,7 @@ func (parent *ParentDB[T]) WhereEncrypted(column string, value string) T {
 		parent.rejectQuery(err)
 		return *parent.dbChild
 	}
-	parent.creator.Driver.WhereIn_(index, values)
+	parent.connection().Driver.WhereIn_(index, values)
 	return *parent.dbChild
 }
 

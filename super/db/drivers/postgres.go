@@ -48,7 +48,11 @@ func CreatePostgressDB(ctx context.Context) types.DBCreator {
 	var user = util.GetEnv(constants.DB_USER, "")
 	var password = util.GetEnv(constants.DB_PASS, "")
 	var dbname = util.GetEnv(constants.DB_DATABASE, "")
-	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=disable", host, quoted(user), quoted(password), quoted(dbname))
+	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=%s", host, quoted(user), quoted(password), quoted(dbname),
+		quoted(util.GetEnv(constants.DB_SSLMODE, "disable")))
+	if authority := util.GetEnv(constants.DB_SSLROOTCERT, ""); authority != "" {
+		ConnectionString += " sslrootcert=" + quoted(authority)
+	}
 	if port := util.GetEnv(constants.DB_PORT, ""); port != "" {
 		// First, so it doesn't replace a port written in DB_HOST ("db port=5433"),
 		// which was the way to choose one when DB_PORT wasn't read.
@@ -156,10 +160,7 @@ func (parent *PostgresDB) Get_(_db types.DBTX, columns []string) [][]any {
 
 	for rows.Next() {
 
-		values := make([]any, len(columns))
-		for i := range values {
-			values[i] = new(any) // create addressable placeholder
-		}
+		values := scanTargets(len(columns))
 
 		if err := rows.Scan(values[:]...); err != nil {
 			slog.ErrorContext(parent.ctx, "reading a row failed", "error", err, "sql", query)
@@ -236,11 +237,7 @@ func (parent *PostgresDB) First_(_db types.DBTX, columns []string) []any {
 	defer logging.Query(parent.ctx, time.Now(), query)
 
 	row := _db.QueryRowContext(parent.ctx, query, parent.Params...)
-	values := make([]any, len(columns))
-
-	for i := range values {
-		values[i] = new(any) // create addressable placeholder
-	}
+	values := scanTargets(len(columns))
 
 	if err := row.Scan(values[:]...); err != nil {
 		// No rows is a normal result (First returns the empty model); only

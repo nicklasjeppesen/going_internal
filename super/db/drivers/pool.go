@@ -14,6 +14,13 @@ import (
 // for every query, and any pool that isn't closed leaks its connections.
 var pools sync.Map // key: driverName + "\x00" + connectionString → *sql.DB
 
+// maxPostgresConns is how many connections an app has to PostgreSQL at most. The
+// database takes 100 in all unless it is set up for more, and refuses the next
+// one ("too many clients already"). With 20 there is room for four instances of
+// an app, or for the new one while the old one still runs. The queries above
+// them wait for their turn. An app changes it with Pool().SetMaxOpenConns.
+const maxPostgresConns = 20
+
 // sharedPool returns the process-wide pool for the connection string,
 // creating it on first use. The returned *sql.DB must NOT be closed.
 func sharedPool(driverName, connectionString string) *sql.DB {
@@ -22,7 +29,7 @@ func sharedPool(driverName, connectionString string) *sql.DB {
 		return db.(*sql.DB)
 	}
 
-	db, err := sql.Open(driverName, connectionString)
+	db, err := openPool(driverName, connectionString)
 	if err != nil {
 		// sql.Open only fails for an unregistered driver name (a programming
 		// error); panic so the request fails instead of the whole process.
@@ -45,13 +52,29 @@ func sharedPool(driverName, connectionString string) *sql.DB {
 		maxConns := max(16, 4*runtime.GOMAXPROCS(0))
 		db.SetMaxOpenConns(maxConns)
 		db.SetMaxIdleConns(maxConns)
+		if line := newSQLiteLine(db, connectionString); line != nil {
+			sqliteLines.Store(db, line)
+		}
+	}
+
+	if driverName == "postgres" {
+		db.SetMaxOpenConns(maxPostgresConns)
+		db.SetMaxIdleConns(maxPostgresConns) // or a busy app closes and opens them all the time
 	}
 
 	if existing, loaded := pools.LoadOrStore(key, db); loaded {
+		sqliteLines.Delete(db)
 		db.Close() // another goroutine won the race; use its pool
 		return existing.(*sql.DB)
 	}
 	return db
+}
+
+func openPool(driverName, connectionString string) (*sql.DB, error) {
+	if driverName == "postgres" {
+		return sql.OpenDB(newPostgresConnector(connectionString)), nil
+	}
+	return sql.Open(driverName, connectionString)
 }
 
 // ResetPools closes every shared pool; the next query opens a fresh one.
@@ -61,6 +84,7 @@ func sharedPool(driverName, connectionString string) *sql.DB {
 func ResetPools() {
 	pools.Range(func(key, db any) bool {
 		db.(*sql.DB).Close()
+		sqliteLines.Delete(db)
 		pools.Delete(key)
 		return true
 	})

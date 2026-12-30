@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/nicklasjeppesen/going_internal/super/collections"
@@ -122,8 +123,10 @@ func (activerecord *ActiveRecord[T]) ToJson() map[string]any {
 }
 
 type ParentDB[T IDB[T]] struct {
-	creator   DBCreator
+	creator   DBCreator // use connection()
+	connected sync.Once
 	dbChild   *T // any type
+	child     T  // what dbChild points at
 	with      []string
 	withCount []string
 	route     string
@@ -150,7 +153,7 @@ type DataResponse[T any] struct {
 type Responsehandler map[string]string
 
 func (parent *ParentDB[T]) GetDriver() IDrivers {
-	return parent.creator.Driver
+	return parent.connection().Driver
 }
 
 func (parent *ParentDB[T]) GetWith() []string {
@@ -225,7 +228,7 @@ func (parent *ParentDB[T]) Select(query string, arguments ...any) ([]map[string]
 	var conn = parent.DbConn()
 
 	if len(arguments) > 0 {
-		query = parent.creator.Driver.Rebind_(query)
+		query = parent.connection().Driver.Rebind_(query)
 	}
 	rows, err := conn.QueryContext(parent.ctx, query, drivers.InUTC(arguments)...)
 	if err != nil {
@@ -281,7 +284,7 @@ func (parent *ParentDB[T]) DbConn() DBTX {
 	if parent.dbconn != nil {
 		return parent.dbconn
 	}
-	pool := parent.creator.Driver.Open(parent.creator.ConnectionString)
+	pool := parent.connection().Driver.Open(parent.connection().ConnectionString)
 	if tx := ctxTx(parent.ctx, pool); tx != nil {
 		return tx
 	}
@@ -301,7 +304,7 @@ func (parent *ParentDB[T]) SetDbConn(conn DBTX) {
 // for an alternative to several conditions.
 func (parent *ParentDB[T]) Or(column string, value any) T {
 	if parent.canSearch(column) {
-		parent.creator.Driver.Or_(column, value)
+		parent.connection().Driver.Or_(column, value)
 	}
 	return *parent.dbChild
 }
@@ -332,9 +335,9 @@ func (parent *ParentDB[T]) OrGroup(conditions func(query T)) T {
 }
 
 func (parent *ParentDB[T]) group(conditions func(query T), or bool) T {
-	parent.creator.Driver.BeginGroup_()
+	parent.connection().Driver.BeginGroup_()
 	conditions(*parent.dbChild)
-	parent.creator.Driver.EndGroup_(or)
+	parent.connection().Driver.EndGroup_(or)
 	return *parent.dbChild
 }
 
@@ -391,19 +394,19 @@ func (parent *ParentDB[T]) CountBy(column string) (map[any]int64, error) {
 //	Ex. Where("id", ">", 2) -> where id > 2
 func (parent *ParentDB[T]) Where(column string, value ...any) T {
 	if parent.canSearch(column) {
-		parent.creator.Driver.Where_(column, value)
+		parent.connection().Driver.Where_(column, value)
 	}
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) WhereMorph(column string, value ...any) T {
-	parent.creator.Driver.Where_(column+"_type", value)
+	parent.connection().Driver.Where_(column+"_type", value)
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) WhereIn(column string, values []any) T {
 	if parent.canSearch(column) {
-		parent.creator.Driver.WhereIn_(column, values)
+		parent.connection().Driver.WhereIn_(column, values)
 	}
 	return *parent.dbChild
 }
@@ -413,47 +416,47 @@ func (parent *ParentDB[T]) WhereIn(column string, values []any) T {
 //
 //	open, err := Todo{}.DB(ctx).WhereNull("completed_at").Count()
 func (parent *ParentDB[T]) WhereNull(column string) T {
-	parent.creator.Driver.WhereNull_(column)
+	parent.connection().Driver.WhereNull_(column)
 	return *parent.dbChild
 }
 
 // WhereNotNull matches the rows where column has a value.
 func (parent *ParentDB[T]) WhereNotNull(column string) T {
-	parent.creator.Driver.WhereNotNull_(column)
+	parent.connection().Driver.WhereNotNull_(column)
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) Limit(limit int) T {
-	parent.creator.Driver.Limit_(limit)
+	parent.connection().Driver.Limit_(limit)
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) OffSet(limit int) T {
-	parent.creator.Driver.OffSet_(limit)
+	parent.connection().Driver.OffSet_(limit)
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) OrderByDesc(column string) T {
 	if parent.canSearch(column) {
-		parent.creator.Driver.OrderByDesc_(column)
+		parent.connection().Driver.OrderByDesc_(column)
 	}
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) OrderBy(column string) T {
 	if parent.canSearch(column) {
-		parent.creator.Driver.OrderBy_(column)
+		parent.connection().Driver.OrderBy_(column)
 	}
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) LockForUpdate() T {
-	parent.creator.Driver.LockForUpdate_()
+	parent.connection().Driver.LockForUpdate_()
 	return *parent.dbChild
 }
 
 func (parent *ParentDB[T]) SharedLock() T {
-	parent.creator.Driver.SharedLock_()
+	parent.connection().Driver.SharedLock_()
 	return *parent.dbChild
 }
 
@@ -481,7 +484,7 @@ func (parent *ParentDB[T]) Save() (T, error) {
 
 	returningValues := object.ReturningValues()
 
-	dbResult, err := parent.creator.Driver.Save_(_db, keys, values, returningValues)
+	dbResult, err := parent.connection().Driver.Save_(_db, keys, values, returningValues)
 	if err != nil {
 		return object, err
 	}
@@ -537,7 +540,7 @@ func (parent *ParentDB[T]) First() T {
 	var accKeys = append(keys, syskeys...)
 
 	var values = parent.queryDriver().First_(_db, accKeys)
-	parent.readError = parent.creator.Driver.ReadError_()
+	parent.readError = parent.connection().Driver.ReadError_()
 	if values == nil {
 		return *parent.dbChild
 	}
@@ -638,9 +641,9 @@ func (parent *ParentDB[T]) Get() Collection[T] {
 	var accKeys = append(keys, syskeys...)
 
 	var allvalues = parent.queryDriver().Get_(_db, accKeys)
-	parent.readError = parent.creator.Driver.ReadError_()
+	parent.readError = parent.connection().Driver.ReadError_()
 	var rowErrors []error
-	var mylist = []T{}
+	var mylist = make([]T, 0, len(allvalues))
 	result := make([]ISystemFields, len(allvalues))
 
 	for i, values := range allvalues {
@@ -691,7 +694,7 @@ func (parent *ParentDB[T]) newRow() T {
 // was loaded with keeps its conditions, and they must not decide which rows an
 // Update or Delete of the loaded model hits.
 func (parent *ParentDB[T]) writeDriver() IDrivers {
-	driver := parent.creator.Driver.Clone()
+	driver := parent.connection().Driver.Clone()
 	driver.SetTable((*parent.dbChild).GetTable())
 	return driver
 }
@@ -766,7 +769,7 @@ func (parent *ParentDB[T]) Delete() error {
 // that With didn't load.
 func (parent *ParentDB[T]) checkDelete() error {
 	child := *parent.dbChild
-	if child.PrimaryKey() != nil || parent.queryError != nil || parent.deletedRows == onlyDeleted || parent.creator.Driver.IsLimited_() {
+	if child.PrimaryKey() != nil || parent.queryError != nil || parent.deletedRows == onlyDeleted || parent.connection().Driver.IsLimited_() {
 		return nil
 	}
 	return fmt.Errorf("delete from %s: the model has no id and the query has no conditions, so it would delete every row", child.GetTable())
@@ -804,7 +807,7 @@ func (parent *ParentDB[T]) forceDelete() error {
 // Deprecated: use db.Transaction(ctx, fn). Models made with DB(ctx) inside fn
 // join the transaction without WithTx, and raw SQL runs on db.Conn(ctx).
 func (parent *ParentDB[T]) Transaction(fn func(tx *sql.Tx) error) error {
-	pool := parent.creator.Driver.Open(parent.creator.ConnectionString) // shared pool
+	pool := parent.connection().Driver.Open(parent.connection().ConnectionString) // shared pool
 	return transactionOn(parent.ctx, pool, func(ctx context.Context) error {
 		tx := TxFrom(ctx)
 		oldConnection, oldContext := parent.dbconn, parent.ctx
@@ -833,7 +836,7 @@ func (parent *ParentDB[T]) GetCtx() context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pool := parent.creator.Driver.Open(parent.creator.ConnectionString)
+	pool := parent.connection().Driver.Open(parent.connection().ConnectionString)
 	return context.WithValue(ctx, txKey{}, txState{tx: tx, pool: pool})
 }
 
@@ -841,7 +844,7 @@ func (parent *ParentDB[T]) GetCtx() context.Context {
 * Setting up model to use default db connection defined in env
  */
 func CreateORM[T IDB[T]](ctx context.Context, model T) *ParentDB[T] {
-	return createParent(ctx, model, drivers.DefaultDBConnection(ctx))
+	return createParent(ctx, model, DBCreator{})
 }
 
 /*
@@ -855,18 +858,39 @@ func CreateORMWithCustomDB[T IDB[T]](ctx context.Context, model T, dbCreator DBC
 * Create the model
  */
 func createParent[T IDB[T]](ctx context.Context, model T, dbCreator DBCreator) *ParentDB[T] {
-	dbCreator.Driver.SetTable(model.GetTable())
-	model.SetSelf(func() IRepository {
-		var newModel = model.DB(ctx)
-		newModel.SetDBConnection(dbCreator)
-		newModel.With(model.GetWith()...)
-		if copied, ok := any(newModel).(deletedRowsCopier); ok {
-			copied.copyDeletedRows(model)
-		}
-		return newModel
-	})
-	model.SetDBConnection(dbCreator)
-	parent := &ParentDB[T]{creator: dbCreator, dbChild: &model, ctx: ctx}
-	parent.queryDriver() // relations also use the driver directly
+	parent := &ParentDB[T]{creator: dbCreator, child: model, ctx: ctx}
+	parent.dbChild = &parent.child
+	if holder, ok := any(model).(interface{ setConnector(connector) }); ok {
+		holder.setConnector(parent)
+	} else {
+		model.SetSelf(parent.copySelf)
+		model.SetDBConnection(parent.connection())
+	}
 	return parent
+}
+
+// copySelf is a new query of the same model, on the same connection.
+func (parent *ParentDB[T]) copySelf() IRepository {
+	model := *parent.dbChild
+	newModel := model.DB(parent.ctx)
+	newModel.SetDBConnection(parent.connection())
+	newModel.With(model.GetWith()...)
+	if copied, ok := any(newModel).(deletedRowsCopier); ok {
+		copied.copyDeletedRows(model)
+	}
+	return newModel
+}
+
+// connection is the database and the driver with the query's conditions. It is
+// made the first time it is needed: every row Get returns is a model of its
+// own, and most of them are only read.
+func (parent *ParentDB[T]) connection() DBCreator {
+	parent.connected.Do(func() {
+		if parent.creator.Driver == nil {
+			parent.creator = drivers.DefaultDBConnection(parent.ctx)
+		}
+		parent.creator.Driver.SetTable((*parent.dbChild).GetTable())
+		parent.setScope(parent.creator.Driver) // relations also use the driver directly
+	})
+	return parent.creator
 }

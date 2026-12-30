@@ -3,6 +3,7 @@ package relationship
 import (
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/nicklasjeppesen/going_internal/super/collections"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
@@ -14,7 +15,15 @@ import (
 
 // countKey makes the values of a key comparable, whatever Go type the driver
 // or the model gives them (int64 from the database, int in a model, …).
-func countKey(value any) string { return fmt.Sprint(value) }
+func countKey(value any) string {
+	switch value := value.(type) {
+	case int64:
+		return strconv.FormatInt(value, 10)
+	case string:
+		return value
+	}
+	return fmt.Sprint(value)
+}
 
 // localValues are the parents' different values of localKey, without empty ones.
 func localValues(parents []ISystemFields, localKey string) []any {
@@ -36,7 +45,8 @@ func byValue[T ISystemFields](models []T, column string) map[string][]T {
 	out := make(map[string][]T, len(models))
 	for _, model := range models {
 		if value, _ := model.Value(column); value != nil {
-			out[countKey(value)] = append(out[countKey(value)], model)
+			key := countKey(value)
+			out[key] = append(out[key], model)
 		}
 	}
 	return out

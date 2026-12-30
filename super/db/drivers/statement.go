@@ -404,6 +404,11 @@ func (statement *statement) updateSQL(columns []string, values []any) (string, [
 // lost without a word.
 func updateRows(ctx context.Context, _db types.DBTX, table, query string, parameters []any) error {
 	defer logging.Query(ctx, time.Now(), query)
+	done, err := TakeTurn(ctx, _db)
+	if err != nil {
+		return fmt.Errorf("update %s: %w", table, err)
+	}
+	defer done()
 	result, err := _db.ExecContext(ctx, query, parameters...)
 	if err != nil {
 		return fmt.Errorf("update %s: %w", table, err)
@@ -416,4 +421,14 @@ func updateRows(ctx context.Context, _db types.DBTX, table, query string, parame
 		return fmt.Errorf("update %s: the row doesn't exist: %w", table, sql.ErrNoRows)
 	}
 	return nil
+}
+
+// scanTargets are count pointers to an any, for reading a row into.
+func scanTargets(count int) []any {
+	both := make([]any, 2*count) // one slice, since this is made for every row
+	values, pointers := both[:count:count], both[count:]
+	for i := range values {
+		pointers[i] = &values[i]
+	}
+	return pointers
 }

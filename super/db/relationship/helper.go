@@ -3,9 +3,12 @@ package relationship
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/nicklasjeppesen/going_internal/super/db/internal/model"
 	. "github.com/nicklasjeppesen/going_internal/super/db/types"
@@ -117,22 +120,71 @@ type callerMethod []string
 // callerMethodOf finds the relation method that is making a relation for parent.
 // Call it from New….
 func callerMethodOf(parent any) callerMethod {
-	frames := callersFrom(4) // after Callers, callersFrom, callerMethodOf and New…
+	call := relationCall{modelType: model.Type(parent)}
+	runtime.Callers(3, call.stack[:]) // after Callers, callerMethodOf and New…
+	if caller, ok := (*knownCallers.Load())[call]; ok {
+		return caller
+	}
+	caller, isWhole := callerMethodIn(call.modelType, runtime.CallersFrames(call.stack[:]))
+	if !isWhole {
+		caller, _ = callerMethodIn(call.modelType, callersFrom(4)) // after Callers, callersFrom, callerMethodOf and New…
+		return caller
+	}
+	remember(call, caller)
+	return caller
+}
+
+// relationCall is a place in the code where a relation is made: the innermost
+// functions that were running. It always gives the same callerMethod.
+type relationCall struct {
+	modelType reflect.Type
+	stack     [8]uintptr
+}
+
+// knownCallers is the callerMethod of the places that have made a relation.
+// Finding out takes long, and a page can ask for the relations of many rows. The
+// map is never changed, only replaced, so it is read without a lock.
+var (
+	knownCallers = newKnownCallers()
+	remembering  sync.Mutex
+)
+
+// maxKnownCallers is how many are remembered; then it starts over.
+const maxKnownCallers = 2000
+
+func newKnownCallers() *atomic.Pointer[map[relationCall]callerMethod] {
+	var known atomic.Pointer[map[relationCall]callerMethod]
+	known.Store(&map[relationCall]callerMethod{})
+	return &known
+}
+
+func remember(call relationCall, caller callerMethod) {
+	remembering.Lock()
+	defer remembering.Unlock()
+	known := map[relationCall]callerMethod{}
+	if old := *knownCallers.Load(); len(old) < maxKnownCallers {
+		maps.Copy(known, old)
+	}
+	known[call] = caller
+	knownCallers.Store(&known)
+}
+
+// callerMethodIn is callerMethodOf for the functions in frames. isWhole is false
+// when there are too few of them to tell.
+func callerMethodIn(modelType reflect.Type, frames *runtime.Frames) (caller callerMethod, isWhole bool) {
 	frame, more := frames.Next()
 	for more && strings.Contains(frame.Function, "/super/db.(*ActiveRecord[") {
 		frame, more = frames.Next()
 	}
-	caller := callerMethod{frame.Function}
-
-	modelType := model.Type(parent)
+	caller = callerMethod{frame.Function}
 	for more && modelType != nil {
 		frame, more = frames.Next()
 		if !isRelationMethod(modelType, frame.Function) {
-			break
+			return caller, true
 		}
 		caller = append(caller, frame.Function)
 	}
-	return caller
+	return caller, more
 }
 
 // name is the outermost method that has returned the relation. One that is still

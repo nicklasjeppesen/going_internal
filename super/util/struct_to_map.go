@@ -35,6 +35,9 @@ func HasJsonFunc(v any) any {
 	}
 
 	if t.Kind() == reflect.Slice {
+		if list := reflect.ValueOf(v); list.Kind() == reflect.Slice && !list.IsNil() && sameAsJSON(t) {
+			return v
+		}
 		list := []any{}
 		fieldValue := reflect.ValueOf(v)
 		for i := 0; i < fieldValue.Len(); i++ {

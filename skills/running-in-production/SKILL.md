@@ -32,8 +32,18 @@ Going's docs: `.agents/skills/writing-going-apps/scripts/going-docs.sh app`.
   in local time (they are read in UTC) and to run a job at a local time.
 - Keep the database and uploads in a mounted data folder (e.g. `DATA_DIR=/data`, `DB_PATH`, `UPLOAD_DIR`), with
   SQLite in WAL mode and a busy timeout (`?_journal_mode=WAL&_busy_timeout=5000`).
+  The `-wal` file beside the database belongs to it: never delete it, and copy both. Going empties it at 16 MB, but not
+  while somebody reads for a long time.
 - **PostgreSQL** is `DB_CONNECTION=Postgres` (capital P) with `DB_HOST`, `DB_PORT` (5432 when empty), `DB_USER`, `DB_PASS`
-  and `DB_DATABASE`. Going connects without TLS (`sslmode=disable`): keep the database on a private network.
+  and `DB_DATABASE`. Without `DB_SSLMODE` Going connects without TLS, which is only for a private network.
+  Over any other set `DB_SSLMODE=verify-full`, and `DB_SSLROOTCERT` to the provider's certificate file when it isn't signed
+  by a public authority. `require` encrypts, but doesn't check who answers.
+  A query, `BEGIN` or `COMMIT` that PostgreSQL doesn't answer within 30 seconds fails (`DB_ANSWER_TIMEOUT_MS`, 0 is no
+  limit). For a report that takes longer, give its ctx a limit of its own with `context.WithTimeout`: then that one
+  counts. Migrations have no limit.
+  An app has at most 20 connections, and further queries wait for their turn. PostgreSQL takes 100 in all, so there is
+  room for four instances; with more of them, or a bigger database, set it in `main.go`:
+  `db.Pool().SetMaxOpenConns(10)` and `SetMaxIdleConns(10)`.
 - Add a `/health` route that answers without login.
 - **Run `art migrate` in the deploy**, before the new version starts: the template doesn't run migrations at start-up.
   It exits with an error code when one fails; stop the deploy there. Test a new one on a copy of the production

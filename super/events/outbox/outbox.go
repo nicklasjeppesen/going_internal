@@ -162,7 +162,7 @@ func (r *Relay) Retry(ctx context.Context) error {
 	ctx = db.WithoutTx(ctx)
 	stale := stamp(time.Now().Add(-StaleClaim))
 	for _, table := range []string{"domain_events", "event_deliveries"} {
-		if _, err := db.Pool().ExecContext(ctx, db.Rebind(`UPDATE `+table+` SET claimed_at = '' WHERE claimed_at != '' AND claimed_at < ?`), stale); err != nil {
+		if _, err := write(ctx, db.Rebind(`UPDATE `+table+` SET claimed_at = '' WHERE claimed_at != '' AND claimed_at < ?`), stale); err != nil {
 			return fmt.Errorf("outbox: free stale claims: %w", err)
 		}
 	}
