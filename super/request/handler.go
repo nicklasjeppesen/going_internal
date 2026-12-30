@@ -3,11 +3,14 @@ package request
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/nicklasjeppesen/going_internal/super/internal/action"
 )
 
 // Cache only the reflect.Type slices, NOT reflect.Value
@@ -70,30 +73,30 @@ func getCallPlan(fnValue reflect.Value) []ArgHandler {
 }
 
 func buildHandler(paramType reflect.Type) ArgHandler {
-	switch {
-	case paramType.Name() == "ResponseWriter":
+	switch action.KindOf(paramType) {
+	case action.ResponseWriter:
 		return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
 			return reflect.ValueOf(w), nil
 		}
 
-	case paramType == reflect.TypeOf((*http.Request)(nil)):
+	case action.HTTPRequest:
 		return func(_ http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
 			return reflect.ValueOf(r), nil
 		}
 
-	case strings.HasPrefix(paramType.Name(), "RequestBodybase["):
+	case action.RequestBody:
 		meta := getStructMeta(paramType) // cachet metadata
 		return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
 			return handleRequestBodyWithMeta(w, r, paramType, meta)
 		}
 
-	case strings.HasPrefix(paramType.Name(), "Requestbase"):
+	case action.Request:
 		return func(w http.ResponseWriter, r *http.Request, _ []string, _ *int) (reflect.Value, error) {
 			_, v := handleRequest(w, r, paramType)
 			return v, nil
 		}
 
-	case isSignedInt(paramType.Kind()):
+	case action.SignedInteger:
 		// int, int8, int16, int32 and int64 (and named types of them, e.g. an
 		// ID type): the next path value, parsed for the type's size.
 		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
@@ -108,7 +111,7 @@ func buildHandler(paramType reflect.Type) ArgHandler {
 			return reflect.ValueOf(v).Convert(paramType), nil
 		}
 
-	case isUnsignedInt(paramType.Kind()):
+	case action.UnsignedInteger:
 		// uint, uint8, uint16, uint32 and uint64: the next path value, which
 		// must not be negative.
 		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
@@ -123,14 +126,15 @@ func buildHandler(paramType reflect.Type) ArgHandler {
 			return reflect.ValueOf(v).Convert(paramType), nil
 		}
 
-	case paramType.Kind() == reflect.String:
+	case action.Text:
+		// string and named types of it, e.g. a Slug: the next path value.
 		return func(_ http.ResponseWriter, _ *http.Request, argStrings []string, argIndex *int) (reflect.Value, error) {
 			if *argIndex >= len(argStrings) {
 				return reflect.Value{}, fmt.Errorf("missing parameter")
 			}
 			v := argStrings[*argIndex]
 			*argIndex++
-			return reflect.ValueOf(v), nil
+			return reflect.ValueOf(v).Convert(paramType), nil
 		}
 	}
 
@@ -178,7 +182,7 @@ func CallUnknownFunc(fn interface{}, argStrings []string, w http.ResponseWriter,
 	for _, handler := range plan {
 		v, err := handler(w, r, argStrings, &argIndex)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			answerBadInput(err, w, r)
 			return
 		}
 		args = append(args, v)
@@ -393,33 +397,49 @@ func buildRequestBody(paramType reflect.Type, w http.ResponseWriter, r *http.Req
 	return requestBody
 }
 
-// Assume the return type is always a type of func(http.ResponseWriter, *http.Request)
-func handleReturnValues(returnvalues []reflect.Value, w http.ResponseWriter, r *http.Request) {
-
-	// Checking if return type is a correct reponse type.
-	if len(returnvalues) >= 1 {
-		if fn, ok := returnvalues[0].Interface().(func(http.ResponseWriter, *http.Request)); ok {
-			fn(w, r)
-		} // others?
+// handleReturnValues answers with what an action returned:
+//
+//   - a func(http.ResponseWriter, *http.Request), also as a type of its own such
+//     as http.HandlerFunc or response.RouteRedirect: it writes the answer
+//   - an http.Handler: the same
+//   - an error, alone or last: it is logged, and the answer is 500 without its
+//     text
+//   - nil, or nothing: the action has written the answer itself
+//
+// The router refuses an action that returns anything else when the app starts
+// (see the action package).
+func handleReturnValues(returnValues []reflect.Value, w http.ResponseWriter, r *http.Request) {
+	if len(returnValues) == 0 {
+		return
 	}
-}
-
-// isSignedInt reports whether kind is one of Go's signed integer kinds; such
-// a handler parameter gets the next path value (see getCallPlan).
-func isSignedInt(kind reflect.Kind) bool {
-	switch kind {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return true
+	if err, isError := returnValues[len(returnValues)-1].Interface().(error); isError {
+		slog.Error("an action returned an error", "error", err, "method", r.Method, "path", r.URL.Path)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
 	}
-	return false
-}
 
-// isUnsignedInt reports whether kind is one of Go's unsigned integer kinds
-// (uintptr is not a path value and is left out).
-func isUnsignedInt(kind reflect.Kind) bool {
-	switch kind {
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return true
+	returned := returnValues[0].Interface()
+	if result, isResult := returned.(action.Result); isResult && result != nil {
+		result(w, r)
+		return
 	}
-	return false
+	value := reflect.ValueOf(returned)
+	switch value.Kind() {
+	case reflect.Invalid:
+		return // a nil interface
+	case reflect.Func, reflect.Pointer:
+		if value.IsNil() {
+			return
+		}
+	}
+	if value.CanConvert(action.ResultType) {
+		value.Convert(action.ResultType).Interface().(action.Result)(w, r)
+		return
+	}
+	if handler, isHandler := returned.(http.Handler); isHandler {
+		handler.ServeHTTP(w, r)
+		return
+	}
+	slog.Error("an action returned a value that can't be sent", "type", value.Type().String(), "method", r.Method, "path", r.URL.Path)
+	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 }

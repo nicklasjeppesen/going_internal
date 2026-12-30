@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
-	form "github.com/go-playground/form"
 )
 
 func parseDataToOrm(r *http.Request, target any) error {
@@ -51,8 +49,7 @@ func decodeFormBody(r *http.Request, target any) error {
 		return err
 	}
 
-	decoder := form.NewDecoder()
-	return decoder.Decode(target, r.Form)
+	return decodeForm(r, target)
 }
 
 func decodeMultipartForm(r *http.Request, target any) error {
@@ -60,8 +57,7 @@ func decodeMultipartForm(r *http.Request, target any) error {
 		return err
 	}
 
-	decoder := form.NewDecoder()
-	return decoder.Decode(target, r.Form)
+	return decodeForm(r, target)
 }
 
 // parseQueryForm makes the body of a QUERY request available through r.Form.

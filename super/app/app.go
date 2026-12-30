@@ -80,8 +80,6 @@ func (app App) Start() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	recoveryHandler := middleware.PanicRecovery(middleware.SecurityHeaders(limitRequestBody(app.Router, maxBodyBytes())))
-
 	// Serve static files from the "assets" directory
 	fs := http.FileServer(http.Dir("internal/resources/assets"))
 	app.Router.Handle("GET /assets/", http.StripPrefix("/assets/", withServiceWorkerAllowed(fs)))
@@ -89,13 +87,13 @@ func (app App) Start() {
 	// 2. Setup HTTP layer
 	server := &http.Server{
 		Addr:    getPort(),
-		Handler: recoveryHandler,
+		Handler: app.handler(writeTimeout),
 		// Without timeouts a client can hold a connection (and a goroutine)
 		// open forever by sending its request very slowly ("slowloris").
 		// Websockets are not affected: the upgrade clears these deadlines.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -119,6 +117,17 @@ func (app App) Start() {
 	// 4. Graceful Shutdown
 	<-ctx.Done()
 	handleShutDown(server, app.Scheduler)
+}
+
+// writeTimeout is how long the server waits for a client to take the next part
+// of an answer, and how long a handler may take before the first part.
+const writeTimeout = 120 * time.Second
+
+// handler is everything a request goes through: the app's routes, and what
+// surrounds all of them.
+func (app App) handler(writeTimeout time.Duration) http.Handler {
+	routes := limitRequestBody(keepWriting(answerPreflight(app.Router), writeTimeout), maxBodyBytes())
+	return middleware.PanicRecovery(middleware.SecurityHeaders(routes))
 }
 
 // handleShutDown stops the HTTP server and background scheduler gracefully,

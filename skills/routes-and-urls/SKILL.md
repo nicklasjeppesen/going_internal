@@ -13,9 +13,10 @@ README's "Named routes and URLs".
 - Web routes are in `internal/routes/web.go`: `webrouter.Get/Post(path, new(PostController), "Show").Name("posts.show")`.
   A part with its own prefix and middleware is a group, `webrouter.Group("/admin").Middleware(requireAdmin)`
   (groups nest and inherit middleware; see `web.go` and `api.go`); per-route middleware with `.AddMiddleware(…)`.
-- Going gotcha (v0.1.26): a route's path, and the path its name stands for, is fixed when it is added, so
-  `router.Addprefix("/x")` only affects routes added after it. Use `Group`, never a prefix set on a router after
-  its routes.
+  A group's middleware is for all its routes, also those added before `.Middleware(…)`, so a route that must be open
+  goes on another group. `Addprefix` works on the routes already there too.
+- `router.Resource("/posts", new(PostController))` adds the CRUD routes the controller has. `Only` and `Except` limit
+  them, in any order.
 - **Every route has a name**, `area.action` (`posts.index`, `posts.show`, `posts.comments.store`).
 - Go 1.22 mux patterns: `/{$}` is the exact root, `{id}` a path value.
 - Plain HTML forms only send GET and POST, so a form-driven delete is `POST …/delete` (or your app's word for it).
@@ -28,6 +29,12 @@ README's "Named routes and URLs".
   `func (c *PostController) Show(r Request, team, id int64)` for `/teams/{team}/posts/{id}`.
 - Going matches path values to the action's number and text parameters **by position, not by name** (Go keeps no
   parameter names at runtime), so `(r, id int64)` there would get the team as `id`. Every integer type works.
+- **The app doesn't start with a route that can't work** (v0.1.30): an action that takes another number of values than
+  the path has (take them all, or none and read them with `r.Param("id")`), a parameter or a return value the router
+  doesn't know, or a hook with `Only`/`Except` for an action the controller doesn't have. The message lists every
+  mistake with its file and line, and a test that calls `RegisterRoutes` shows them too.
+- An action returns a `Result`, an `error` (logged, and answered 500 without its text), or both; `nil` means that it
+  has written the answer itself.
 - One action can't serve two routes with different fields: split it (`Index` and `Show`, or a second controller).
 - A before-action gets no parameters: it reads the value by name (`r.R.PathValue("id")`, or `r.ParamInt64`).
 - Query values: `r.Param("q")`, `r.ParamInt(…)`, `r.ParamInt64(…)`, `r.PageNumber()`.

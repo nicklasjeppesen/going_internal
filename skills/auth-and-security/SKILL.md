@@ -37,15 +37,17 @@ Going's docs: `.agents/skills/writing-going-apps/scripts/going-docs.sh middlewar
 - Never log secrets, passwords, tokens or codes. Mark secret row fields `json:"-"` and `hidden:"true"`.
 - Links in mails use a configured public URL, never the request's Host.
 
-## CSRF (checked against v0.1.26)
+## CSRF (checked against v0.1.30)
 
 - `middleware.CsrfMiddleware` is in the web middleware group. Forms include `{{csrf_token .}}`; JS `fetch` POSTs
   send `csrf_token` in the body (form-encoded or JSON).
-- Going sets the CSRF cookie without `Path`, so it only applies under the path where it was made and POSTs to other
-  paths fail with 401; `CsrfCookieMiddleware` (before it, in `middleware/csrf.go`) sets it again on `Path=/`.
+- Going's CSRF cookie lasts one hour from the first page. `CsrfCookieMiddleware` (before it, in `middleware/csrf.go`)
+  extends it while the app is used. Before v0.1.30 it was also needed for `Path=/`.
 - Going only puts the token in the request context on safe methods (GET, HEAD), so a page rendered straight from a
   POST failed in `{{csrf_token .}}`; `CsrfContextMiddleware` (after it) copies the cookie into the context for
   other methods. Remove the two when Going fixes this (`upgrading-going`).
+- `middleware.Cors` goes on the group that other sites may call, before any login check: the browser's question first
+  (an `OPTIONS` request, without cookies) goes through the route's middlewares, never to its action.
 
 ## Roles and permissions
 

@@ -60,6 +60,7 @@ func CsrfMiddleware(next request.Handler) request.Handler {
 			http.SetCookie(req.W, &http.Cookie{
 				Name:     constants.Csrf_token,
 				Value:    csfrToken,
+				Path:     "/", // else only pages in the same "folder" could post with it
 				Expires:  time.Now().Add(1 * time.Hour),
 				Secure:   true,  // only https
 				HttpOnly: false, // Not allowed for http to get

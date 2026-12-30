@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gorilla/securecookie"
 	"github.com/gorilla/sessions"
 	"github.com/nicklasjeppesen/going_internal/super/constants"
 	"github.com/nicklasjeppesen/going_internal/super/util"
@@ -35,6 +36,14 @@ func Store() *sessions.CookieStore {
 		store.Options.Path = "/"
 		store.Options.HttpOnly = true
 		store.Options.SameSite = http.SameSiteLaxMode
+		// A browser throws a cookie away when its name and value are more than
+		// 4096 bytes together; the library only counts the value. This way Save
+		// gives an error instead.
+		for _, codec := range store.Codecs {
+			if secure, isSecure := codec.(*securecookie.SecureCookie); isSecure {
+				secure.MaxLength(4096 - len(constants.Session_info))
+			}
+		}
 		// Secure unless the app explicitly runs on plain http (APP_URL=http://...)
 		store.Options.Secure = !strings.HasPrefix(util.GetEnv(constants.APP_URL, ""), "http://")
 	})

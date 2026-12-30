@@ -144,6 +144,27 @@ Release notes from earlier upgrades:
   - `SetRelationshipHolder` replaces what was loaded, where it added to it before;
   - `relationship.CallerMethodName` is gone: a relation finds its own name;
   - an own `IDrivers` needs `IsLimited_`, `Rebind_` and `ParseTime_`.
+- v0.1.30: the router. The app no longer starts with a route that can't work (see `routes-and-urls`): run the tests, and
+  fix what the message lists. The worst was an action that takes only the last value of `/posts/{post}/comments/{id}`: it
+  got the post. Fixed too: `error`, `http.HandlerFunc` and `RedirectRoute(…)` as an action's return type, `{path...}` as
+  a value, a controller given by value (`HomeController{}`) lost its hooks, preflight questions reach `middleware.Cors`,
+  and an answer may take as long as it needs while the client takes it. To check in the app:
+  - a group's middleware is now also for the routes added before `.Middleware(…)`, and `Addprefix` for routes already
+    added: move a route that was open on purpose out of the group, and remove an `Addprefix` that did nothing;
+  - `Resource(…).Except(…)` no longer turns on what `Only(…)` left out;
+  - `Resource("/posts", PostController{})`, a controller given by value, now also gets the routes of its methods with a
+    pointer receiver (`func (c *PostController) Destroy`), which were left out before. Look for controllers without
+    `new(…)` or `&`, and leave out with `Except(…)` what must not be reached;
+  - a group in a group gets the slash it lacks: `Group("/api").Group("v1")` is `/api/v1`, where it was `/apiv1`. Write
+    the prefix as one text if the address must stay, `Group("/apiv1")`;
+  - errors and flash messages are no longer lost when the form has a long text (the cookie has room for about 2 KB). The
+    longest texts are left out of the old input instead, and `.hasold` is then false, so a page that edits something
+    shows its saved values;
+  - a hook shared by controllers (a mixin) may only name actions that each of them has;
+  - `JWTMiddleware` sends a browser without a login to the route named `login`, and answers 401 when there is none or
+    for a fetch call. It sent everyone back to the page they came from before;
+  - code that shows the 400 text for a wrong number in a form: see `validation-and-forms`;
+  - `CsrfCookieMiddleware` is no longer needed for `Path=/`, only for a cookie that lasts longer than an hour.
 
 ## 5. Verify
 

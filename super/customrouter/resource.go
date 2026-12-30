@@ -46,13 +46,15 @@ func defaultResourceActions() map[string]resourceAction {
 // MyRouter.Resource. Its methods configure the routes and return the
 // Resource, so they chain; call them before RegisterRoutes.
 type Resource struct {
-	root    *MyRouter
-	path    string // full collection path, group prefix included
+	router  *MyRouter
+	path    string // collection path, without the router's prefix
+	owner   string // who has the names in the route package, see Route.owner
 	name    string
 	param   string
 	actions map[string]resourceAction
-	index   map[string]int // action → position in root.Handlers
-	enabled map[string]bool
+	index   map[string]int // action → position in the root router's Handlers
+	only    []string       // from Only; nil when it wasn't called
+	except  []string       // from Except
 }
 
 // Resource registers the CRUD routes of a controller under path, for the
@@ -84,22 +86,21 @@ func (router *MyRouter) Resource(path string, controller interface{}) *Resource 
 		panic("customrouter: Resource(" + path + ") needs a controller")
 	}
 	resource := &Resource{
-		root:    router.rootRouter(),
-		path:    strings.TrimSuffix(router.prefix+path, "/"),
+		router:  router,
+		path:    path,
+		owner:   strings.TrimSuffix(router.prefix+path, "/"),
 		param:   "id",
 		actions: defaultResourceActions(),
 		index:   map[string]int{},
-		enabled: map[string]bool{},
 	}
 
+	controller = asPointer(controller)
 	controllerValue := reflect.ValueOf(controller)
 	for _, action := range resourceActions {
 		if !controllerValue.MethodByName(action).IsValid() {
 			continue
 		}
-		resource.enabled[action] = true
-		resource.index[action] = len(resource.root.Handlers)
-		router.dispatch(resource.actions[action].method, "", controller, action)
+		resource.index[action] = router.dispatch(resource.actions[action].method, "", controller, action).index
 	}
 	if len(resource.index) == 0 {
 		panic(fmt.Sprintf("customrouter: Resource(%s): %T has none of the methods %s (check the pointer receiver)",
@@ -148,7 +149,7 @@ func (resource *Resource) setSegment(action, segment string) {
 func (resource *Resource) Action(action, method, segment string) *Resource {
 	routing, ok := resource.actions[action]
 	if !ok {
-		panic(fmt.Sprintf("customrouter: Resource(%s).Action: unknown action %q (want one of %s)", resource.path, action, strings.Join(resourceActions, ", ")))
+		panic(fmt.Sprintf("customrouter: Resource(%s).Action: unknown action %q (want one of %s)", resource.fullPath(), action, strings.Join(resourceActions, ", ")))
 	}
 	routing.method = strings.ToUpper(method)
 	routing.segment = strings.Trim(segment, "/")
@@ -157,36 +158,62 @@ func (resource *Resource) Action(action, method, segment string) *Resource {
 	return resource
 }
 
-// Only keeps just the listed actions (of those the controller has).
+// Only keeps just the listed actions (of those the controller has). Together
+// with Except, in any order, an action must be in Only and not in Except.
 func (resource *Resource) Only(actions ...string) *Resource {
-	for action := range resource.index {
-		resource.enabled[action] = containsFold(actions, action)
-	}
+	resource.checkActions("Only", actions)
+	resource.only = append([]string{}, actions...)
 	resource.apply()
 	return resource
 }
 
-// Except leaves out the listed actions.
+// Except leaves out the listed actions, also when Only lists them or Except is
+// called again with others.
 func (resource *Resource) Except(actions ...string) *Resource {
-	for action := range resource.index {
-		resource.enabled[action] = !containsFold(actions, action)
-	}
+	resource.checkActions("Except", actions)
+	resource.except = append(resource.except, actions...)
 	resource.apply()
 	return resource
+}
+
+// checkActions panics on a name that isn't one of the seven actions: a misspelt
+// one in Except would leave the route open.
+func (resource *Resource) checkActions(method string, actions []string) {
+	for _, action := range actions {
+		if !containsFold(resourceActions, action) {
+			panic(fmt.Sprintf("customrouter: Resource(%s).%s: unknown action %q (want one of %s)", resource.fullPath(), method, action, strings.Join(resourceActions, ", ")))
+		}
+	}
+}
+
+// enabled reports whether the resource routes the action.
+func (resource *Resource) enabled(action string) bool {
+	if _, found := resource.index[action]; !found {
+		return false // the controller doesn't have it
+	}
+	if resource.only != nil && !containsFold(resource.only, action) {
+		return false
+	}
+	return !containsFold(resource.except, action)
 }
 
 // Path is the path pattern of one action, e.g. "/posts/{id}/edit", or "" if
 // the resource does not route it.
 func (resource *Resource) Path(action string) string {
-	if _, ok := resource.index[action]; !ok || !resource.enabled[action] {
+	if !resource.enabled(action) {
 		return ""
 	}
 	return resource.pathFor(action)
 }
 
+// fullPath is the collection path with the prefix the router has now.
+func (resource *Resource) fullPath() string {
+	return strings.TrimSuffix(resource.router.prefix+resource.path, "/")
+}
+
 func (resource *Resource) pathFor(action string) string {
 	routing := resource.actions[action]
-	path := resource.path
+	path := resource.fullPath()
 	if routing.member {
 		path += "/{" + resource.param + "}"
 	}
@@ -203,33 +230,26 @@ func (resource *Resource) pathFor(action string) string {
 // registers their names (first forgetting the names they had, so renaming a
 // resource or leaving an action out frees the old names).
 func (resource *Resource) apply() {
+	routes := resource.router.rootRouter().Handlers
 	for _, handlerIndex := range resource.index {
-		if registered := &resource.root.Handlers[handlerIndex]; registered.name != "" && !registered.disabled {
+		if registered := &routes[handlerIndex]; registered.name != "" && !registered.disabled {
 			route.Unregister(registered.name)
 		}
 	}
 	for action, handlerIndex := range resource.index {
-		registered := &resource.root.Handlers[handlerIndex]
+		registered := &routes[handlerIndex]
 		registered.httpType = resource.actions[action].method
 		registered.path = resource.pathFor(action)
-		registered.disabled = !resource.enabled[action]
+		registered.owner = "resource " + resource.owner + " " + action
+		registered.disabled = !resource.enabled(action)
 		registered.name = ""
 		if resource.name != "" {
 			registered.name = resource.name + "." + strings.ToLower(action)
 		}
 	}
 	for _, action := range resourceActions {
-		handlerIndex, routed := resource.index[action]
-		if !routed {
-			continue
-		}
-		registered := resource.root.Handlers[handlerIndex]
-		if registered.name == "" || registered.disabled {
-			continue
-		}
-		owner := "resource " + resource.path + " " + action
-		if err := route.RegisterFor(owner, registered.name, registered.httpType, registered.path); err != nil {
-			panic(err.Error())
+		if handlerIndex, routed := resource.index[action]; routed {
+			routes[handlerIndex].registerName()
 		}
 	}
 }

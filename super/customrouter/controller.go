@@ -21,7 +21,9 @@ import (
 //     writing a response itself in that case (e.g. 401/redirect).
 //
 // Action names are matched case-insensitively against the method name used
-// when registering the route (e.g. Get("/x", c, "Show") -> action "Show").
+// when registering the route (e.g. Get("/x", c, "Show") -> action "Show"). A
+// name the controller has no method for stops the app at startup, since the
+// hook would silently not run (see checkRoutes).
 type BeforeAction struct {
 	only    []string
 	except  []string
@@ -160,14 +162,20 @@ func containsFold(list []string, s string) bool {
 // user) belong to that one request only — concurrent requests never share
 // them, and Loader's hooks are registered once per instance.
 //
-// A controller registered as a value (e.g. HomeController{}) is resolved once
-// and shared; its value-receiver methods work on copies anyway.
+// A controller registered as a value (e.g. HomeController{}) works the same: it
+// is registered as a pointer to a copy of it (see asPointer).
 //
 // Everything is resolved once at registration too, so a missing dependency or
-// a misspelled action still panics at startup.
-func buildControllerAction(container *Container, controller interface{}, methodName string) Modifier {
+// a misspelled action still panics at startup. What was resolved is returned as
+// the routeAction, for the check in RegisterRoutes.
+func buildControllerAction(container *Container, controller interface{}, methodName string) (Modifier, *routeAction) {
 	newController := controllerFactory(container, controller)
-	resolveControllerMethod(newController(), methodName) // fail fast at startup
+	registered := newController()
+	called := &routeAction{
+		name:       fmt.Sprintf("%T.%s", registered, methodName),
+		signature:  reflect.TypeOf(resolveControllerMethod(registered, methodName)), // fail fast at startup
+		controller: registered,
+	}
 
 	return func(req *request.Requestbase) {
 		resolved := newController()
@@ -183,12 +191,7 @@ func buildControllerAction(container *Container, controller interface{}, methodN
 			}
 		}
 
-		var urlParamKeys = extractPathParams(req.R.Pattern)
-		var urlParam []string
-		for _, key := range urlParamKeys {
-			urlParam = append(urlParam, req.R.PathValue(key))
-		}
-		request.CallUnknownFunc(action, urlParam, req.W, req.R)
+		request.CallUnknownFunc(action, pathValues(req.R), req.W, req.R)
 
 		for _, after := range afterActionsOf(resolved) {
 			if !actionApplies(methodName, after.only, after.except) {
@@ -196,15 +199,30 @@ func buildControllerAction(container *Container, controller interface{}, methodN
 			}
 			after.Handler(*req)
 		}
+	}, called
+}
+
+// asPointer is a controller given by value (HomeController{}) as a pointer to a
+// copy of it; anything else is returned as it is. Only the pointer has the
+// methods with a pointer receiver, among them BaseController's BeforeActions: a
+// controller used as a value would lose its hooks, and with them its access
+// checks.
+func asPointer(controller interface{}) interface{} {
+	value := reflect.ValueOf(controller)
+	if value.Kind() != reflect.Struct {
+		return controller
 	}
+	pointer := reflect.New(value.Type())
+	pointer.Elem().Set(value)
+	return pointer.Interface()
 }
 
 // controllerFactory returns a func that produces a ready-to-use controller.
-// For a pointer to a struct it builds a new instance on every call (a copy of
-// the registered controller with its hooks cleared, then Loader); for
+// For a struct or a pointer to one it builds a new instance on every call (a
+// copy of the registered controller with its hooks cleared, then Loader); for
 // anything else it resolves once and always returns that.
 func controllerFactory(container *Container, controller interface{}) func() interface{} {
-	value := reflect.ValueOf(controller)
+	value := reflect.ValueOf(asPointer(controller))
 	if value.Kind() != reflect.Pointer || value.IsNil() || value.Elem().Kind() != reflect.Struct {
 		resolved := ResolveDependencies(container, controller)
 		return func() interface{} { return resolved }
@@ -217,7 +235,7 @@ func controllerFactory(container *Container, controller interface{}) func() inte
 		if hooks, ok := instance.Interface().(hookResetter); ok {
 			hooks.resetHooks()
 		}
-		return ResolveDependencies(container, instance.Interface())
+		return asPointer(ResolveDependencies(container, instance.Interface()))
 	}
 }
 

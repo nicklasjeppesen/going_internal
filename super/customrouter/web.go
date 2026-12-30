@@ -6,7 +6,7 @@ package customrouter
 import (
 	"log/slog"
 	"net/http"
-	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,15 +35,20 @@ type MyRouter struct {
 	// Handlers is the list of registered routes. Only populated/used on the root router.
 	Handlers []Route
 
-	// middlewares holds the middlewares that will be attached to every route
-	// registered through this router (or a group derived from it).
+	// middlewares holds the middlewares of every route registered through this
+	// router (or a group derived from it).
 	middlewares []middlewarestdlib.Middleware
 
-	// prefix is prepended to every URL path registered through this router.
+	// prefix is prepended to every URL path registered through this router. A
+	// group's starts with its parent's.
 	prefix string
 
-	// root points to the top-level MyRouter that owns Handlers. nil if this *is* the root.
-	root *MyRouter
+	// parent is the router this group was made from with Group. nil if this is
+	// the root.
+	parent *MyRouter
+
+	// groups are the groups made from this router.
+	groups []*MyRouter
 
 	// container is the DI container used to resolve controller Loader() dependencies.
 	// Only meaningful on the root router.
@@ -60,8 +65,8 @@ func (router *MyRouter) UseContainer(container *Container) *MyRouter {
 
 // rootRouter returns the top-level router that owns the Handlers slice.
 func (router *MyRouter) rootRouter() *MyRouter {
-	if router.root != nil {
-		return router.root
+	for router.parent != nil {
+		router = router.parent
 	}
 	return router
 }
@@ -76,29 +81,45 @@ func (router *MyRouter) rootRouter() *MyRouter {
 // Routes registered on the returned router are still stored on the top-level
 // router (so a single RegisterRoutes call picks them all up), but automatically
 // inherit the combined prefix and middlewares of every Group() in the chain.
+//
+// A prefix without a slash in front gets one: Group("admin") is Group("/admin").
+// Only on a router without a prefix, a first part with a dot is a host name, as
+// in the patterns of net/http: Group("api.example.com").
 func (router *MyRouter) Group(prefix string) *MyRouter {
-	return &MyRouter{
-		prefix:      router.prefix + prefix,
-		middlewares: router.inheritedMiddlewares(),
-		root:        router.rootRouter(),
+	if router.prefix == "" {
+		prefix = withSlash(prefix)
+	} else if prefix != "" && !strings.HasPrefix(prefix, "/") {
+		prefix = "/" + prefix
 	}
+	group := &MyRouter{prefix: router.prefix + prefix, parent: router}
+	router.groups = append(router.groups, group)
+	return group
 }
 
-// inheritedMiddlewares are the middlewares a route or sub-group registered
-// through this router gets. The root router's own middlewares are left out:
-// RegisterRoutes wraps every route in them, so copying them here as well would
-// run them twice (e.g. CSRF) – no matter whether they were added before or after
-// the groups and routes were created.
-func (router *MyRouter) inheritedMiddlewares() []middlewarestdlib.Middleware {
-	if router.root == nil {
-		return nil
+// withSlash puts a slash in front of a prefix without one, unless it starts with
+// a host name (something with a dot).
+func withSlash(prefix string) string {
+	first, _, _ := strings.Cut(prefix, "/")
+	if first == "" || strings.Contains(first, ".") {
+		return prefix
 	}
-	return append([]middlewarestdlib.Middleware{}, router.middlewares...)
+	return "/" + prefix
+}
+
+// allMiddlewares are the middlewares a route registered through this router
+// runs through, outermost first: the root router's, then those of each group on
+// the way to this one.
+func (router *MyRouter) allMiddlewares() middlewarestdlib.MiddlewareGroup {
+	if router.parent == nil {
+		return router.middlewares
+	}
+	return append(append(middlewarestdlib.MiddlewareGroup{}, router.parent.allMiddlewares()...), router.middlewares...)
 }
 
 // Middleware appends one or more middlewares to this router/group. Every route
-// registered afterwards through this router (or further groups derived from it)
-// will pass through these middlewares. Returns itself to allow chaining, e.g.:
+// of it (and of the groups derived from it) passes through these middlewares, no
+// matter whether it was registered before or after. Returns itself to allow
+// chaining, e.g.:
 //
 //	adminRouter := webrouter.Group("/admin").Middleware(authMiddleware)
 func (router *MyRouter) Middleware(middlewares ...middlewarestdlib.Middleware) *MyRouter {
@@ -151,26 +172,25 @@ func (router *MyRouter) Query(path string, handlerOrController interface{}, meth
 // dispatch builds the right Modifier (plain handler vs. resolved controller
 // action with DI + before/after hooks) and registers it as a Route.
 func (router *MyRouter) dispatch(httpType, path string, handlerOrController interface{}, methodName ...string) *Route {
-	root := router.rootRouter()
-
-	var modifier Modifier
 	if len(methodName) > 0 {
-		modifier = buildControllerAction(root.container, handlerOrController, methodName[0])
-	} else {
-		modifier = routeHandler(handlerOrController)
+		modifier, called := buildControllerAction(router.rootRouter().container, handlerOrController, methodName[0])
+		return router.add(Route{path: path, httpType: httpType, handler: modifier, action: called})
 	}
+	return router.add(Route{path: path, httpType: httpType, handler: routeHandler(handlerOrController), action: functionAction(handlerOrController)})
+}
 
-	newRoute := Route{
-		root:       root,
-		index:      len(root.Handlers),
-		path:       router.prefix + path,
-		httpType:   httpType,
-		handler:    modifier,
-		middleware: router.inheritedMiddlewares(),
-	}
+// add stores a new route on the root router, with this router's prefix in front
+// of its path.
+func (router *MyRouter) add(newRoute Route) *Route {
+	root := router.rootRouter()
+	newRoute.router = router
+	newRoute.index = len(root.Handlers)
+	newRoute.path = router.prefix + newRoute.path
+	newRoute.owner = newRoute.httpType + " " + newRoute.path
+	newRoute.source = callerOutsideRouter()
 
 	root.Handlers = append(root.Handlers, newRoute)
-	return &root.Handlers[len(root.Handlers)-1]
+	return &root.Handlers[newRoute.index]
 }
 
 // ---- Raw handler API: bypass param-injection/reflection entirely ----
@@ -210,10 +230,10 @@ func (router *MyRouter) HandleQuery(path string, handler request.Handler) *Route
 
 // Route represents a registered HTTP endpoint with its layout, method, handler,
 type Route struct {
-	// root is the router whose Handlers hold this route; with index it finds
-	// the route again (see current).
-	root *MyRouter
-	// Index: position in the webrouter list
+	// router is the router or group the route was registered through; with index
+	// it finds the route again (see current).
+	router *MyRouter
+	// Index: position in the root router's Handlers
 	index int
 	// path: Current URL path (already includes any Group()/Addprefix() prefixes)
 	path string
@@ -225,7 +245,18 @@ type Route struct {
 	// handler: specific handler/controller for the URL
 	handler request.Handler
 
-	// Middleware: list of middlewares that have to return true, to reach the URL
+	// action is what handler calls, for the check in RegisterRoutes; nil for a
+	// raw handler (HandleGet, …), which gets the request as it is.
+	action *routeAction
+
+	// owner is who has the route's name in the route package (see
+	// route.RegisterFor). It stays the same when the path changes afterwards.
+	owner string
+
+	// source is where the app registered the route, "file:line".
+	source string
+
+	// Middleware: the route's own middlewares, after those of its router
 	middleware []middlewarestdlib.Middleware
 
 	// maxBody, if set, replaces the server's request body limit for this route.
@@ -237,8 +268,14 @@ type Route struct {
 }
 
 // uploadReadTimeout is how long a route with MaxBody may take to receive its
-// request body (the server's ReadTimeout would cut slow uploads off).
-const uploadReadTimeout = 15 * time.Minute
+// request body (the server's ReadTimeout would cut slow uploads off), and
+// uploadAnswerTimeout is how long it then has for the answer: the server's
+// WriteTimeout runs from the start of the request, so it would be over before a
+// slow upload is.
+const (
+	uploadReadTimeout   = 15 * time.Minute
+	uploadAnswerTimeout = 2 * time.Minute
+)
 
 // MaxBody lets this route accept request bodies up to n bytes (the server
 // default is 10 MB) and gives it up to 15 minutes to receive the body, e.g.:
@@ -257,82 +294,60 @@ func (router *Route) MaxBody(n int64) *Route {
 // added (the slice grows into new memory); going through root and index
 // makes Name, MaxBody and AddMiddleware change the real route even then.
 func (router *Route) current() *Route {
-	if router.root == nil || router.index >= len(router.root.Handlers) {
+	if router.router == nil {
 		return router
 	}
-	return &router.root.Handlers[router.index]
+	root := router.router.rootRouter()
+	if router.index >= len(root.Handlers) {
+		return router
+	}
+	return &root.Handlers[router.index]
 }
 
 // httpHandler is an internal helper that constructs a Route (with parameter
 // injection via routeHandler) and appends it to the root router's Handlers.
 func (router *MyRouter) httpHandler(HTTPType string, path string, handler interface{}) *Route {
-	root := router.rootRouter()
-
-	newRoute := Route{
-		root:       root,
-		index:      len(root.Handlers),
-		path:       router.prefix + path,
-		httpType:   HTTPType,
-		handler:    routeHandler(handler),
-		middleware: router.inheritedMiddlewares(),
-	}
-
-	root.Handlers = append(root.Handlers, newRoute)
-	return &root.Handlers[len(root.Handlers)-1]
+	return router.dispatch(HTTPType, path, handler)
 }
 
 // rawHandler is an internal helper that registers a plain http.HandlerFunc
 // with no parameter extraction / reflection dispatch.
 func (router *MyRouter) rawHandler(HTTPType string, path string, handler request.Handler) *Route {
-	root := router.rootRouter()
-
-	newRoute := Route{
-		root:       root,
-		index:      len(root.Handlers),
-		path:       router.prefix + path,
-		httpType:   HTTPType,
-		handler:    handler,
-		middleware: router.inheritedMiddlewares(),
-	}
-
-	root.Handlers = append(root.Handlers, newRoute)
-	return &root.Handlers[len(root.Handlers)-1]
+	return router.add(Route{path: path, httpType: HTTPType, handler: handler})
 }
 
 // Take an controller function (handler) and wrap it in a net/http.ServeMux request
 func routeHandler(handler interface{}) Modifier {
 	return func(req *request.Requestbase) {
-		var urlParamKeys = extractPathParams(req.R.Pattern)
-		var urlParam = []string{}
-		for _, key := range urlParamKeys {
-			urlParam = append(urlParam, req.R.PathValue(key))
-		}
-		request.CallUnknownFunc(handler, urlParam, req.W, req.R)
+		request.CallUnknownFunc(handler, pathValues(req.R), req.W, req.R)
 	}
 }
 
-var pathParamPattern = regexp.MustCompile(`\{([^\}]+)\}`)
+// pathValues are the values the request's address has for the placeholders of
+// its route, in the order of the path.
+func pathValues(r *http.Request) []string {
+	fields := pathFields(r.Pattern)
+	values := make([]string, len(fields))
+	for index, field := range fields {
+		values[index] = r.PathValue(field)
+	}
+	return values
+}
 
-// pathParamCache caches the parameter keys per route pattern; there is a fixed
-// set of patterns, so it is computed once per route instead of per request.
-var pathParamCache sync.Map // pattern → []string
+// pathFieldCache caches the placeholders per route pattern; there is a fixed
+// set of patterns, so they are found once per route instead of per request.
+var pathFieldCache sync.Map // pattern → []string
 
-// ExtractPathParams extracts parameter keys from a path like "/helloworld/{id}/{world}"
-func extractPathParams(pathTemplate string) []string {
-	if cached, ok := pathParamCache.Load(pathTemplate); ok {
+// pathFields are the names of the placeholders in a pattern such as
+// "GET /posts/{post}/files/{path...}": "post" and "path". The end marker "{$}"
+// is not one.
+func pathFields(pattern string) []string {
+	if cached, ok := pathFieldCache.Load(pattern); ok {
 		return cached.([]string)
 	}
-
-	matches := pathParamPattern.FindAllStringSubmatch(pathTemplate, -1)
-
-	var params []string
-	for _, match := range matches {
-		if len(match) > 1 {
-			params = append(params, match[1])
-		}
-	}
-	pathParamCache.Store(pathTemplate, params)
-	return params
+	fields := route.Fields(pattern)
+	pathFieldCache.Store(pattern, fields)
+	return fields
 }
 
 // Name gives the route a unique name, for making its URL with route.URL,
@@ -345,12 +360,19 @@ func (router *Route) Name(name string) *Route {
 		route.Unregister(current.name)
 	}
 	current.name = name
-	if !current.disabled {
-		if err := route.Register(name, current.httpType, current.path); err != nil {
-			panic(err.Error())
-		}
-	}
+	current.registerName()
 	return current
+}
+
+// registerName gives the route package the route's name with the path it has
+// now. It panics when another route has the name.
+func (router *Route) registerName() {
+	if router.disabled {
+		return
+	}
+	if err := route.RegisterFor(router.owner, router.name, router.httpType, router.path); err != nil {
+		panic(err.Error())
+	}
 }
 
 // AddMiddleware adds one or more route-specific middlewares to the Route.
@@ -377,12 +399,43 @@ func (myrouter *MyRouter) GetURL(name string, parameters ...any) string {
 	return u
 }
 
-// Addprefix prepends a prefix string to the router's existing prefix configuration.
-// Note: only affects routes registered *after* this call, since prefixes are now
-// baked into each route's path at registration time (needed for Group() to work).
+// Addprefix puts a prefix in front of every route of this router and of the
+// groups made from it, no matter whether they were added before or after. A
+// prefix without a slash in front gets one, as in Group.
+//
+//	webrouter.SampleRouter().Addprefix("/sample") // /users is now /sample/users
 func (myRouter *MyRouter) Addprefix(prefix string) *MyRouter {
-	myRouter.prefix = prefix + myRouter.prefix
+	prefix = withSlash(prefix)
+	myRouter.prependPrefix(prefix)
+
+	root := myRouter.rootRouter()
+	for index := range root.Handlers {
+		registeredRoute := &root.Handlers[index]
+		if registeredRoute.router.isWithin(myRouter) {
+			registeredRoute.path = prefix + registeredRoute.path
+			registeredRoute.registerName()
+		}
+	}
 	return myRouter
+}
+
+// prependPrefix changes the prefix that routes added from now on get, on this
+// router and on every group made from it.
+func (myRouter *MyRouter) prependPrefix(prefix string) {
+	myRouter.prefix = prefix + myRouter.prefix
+	for _, group := range myRouter.groups {
+		group.prependPrefix(prefix)
+	}
+}
+
+// isWithin reports whether this router is other, or a group made from it.
+func (myRouter *MyRouter) isWithin(other *MyRouter) bool {
+	for router := myRouter; router != nil; router = router.parent {
+		if router == other {
+			return true
+		}
+	}
+	return false
 }
 
 // AddmiddlewareGroup registers a group of global middlewares onto the router.
@@ -400,23 +453,66 @@ func (myRouter *MyRouter) Addmiddleware(middleware middlewarestdlib.Middleware) 
 // RegisterRoutes registers all defined router Handlers into the provided net/http.ServeMux,
 // injecting route-specific middleware chains along the way. Paths are already fully
 // resolved (prefixes baked in), so no extra prefix is applied here.
+//
+// It panics when a route can't work as it is written, e.g. because its action
+// takes another number of values than the path has, with what is wrong with each
+// (see checkRoutes). So the app doesn't start with a route that would fail, or
+// change the wrong thing, when it is used.
 func (router *MyRouter) RegisterRoutes(r *http.ServeMux) {
+	checkRoutes(router.Handlers)
+
 	for _, registeredRoute := range router.Handlers {
 		if registeredRoute.disabled {
 			continue
 		}
-		final := chain(chain(registeredRoute.handler, registeredRoute.middleware), router.middlewares)
-
-		maxBody := registeredRoute.maxBody
-		r.HandleFunc(registeredRoute.httpType+" "+registeredRoute.path, func(w http.ResponseWriter, req *http.Request) {
-			if maxBody > 0 {
-				request.SetBodyLimit(req, maxBody)
-				_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadReadTimeout))
-			}
-			final(&request.Requestbase{W: w, R: req})
+		handler := chain(registeredRoute.withoutPreflight(), registeredRoute.middleware)
+		r.Handle(registeredRoute.httpType+" "+registeredRoute.path, &endpoint{
+			handler: chain(handler, registeredRoute.router.allMiddlewares()),
+			maxBody: registeredRoute.maxBody,
 		})
 
 		saveNamedRoutes(registeredRoute)
+	}
+}
+
+// endpoint is what the http.ServeMux has for a route.
+type endpoint struct {
+	handler request.Handler // the middlewares around the route's handler
+	maxBody int64
+}
+
+func (registered *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if registered.maxBody > 0 {
+		request.SetBodyLimit(r, registered.maxBody)
+		now, controller := time.Now(), http.NewResponseController(w)
+		_ = controller.SetReadDeadline(now.Add(uploadReadTimeout))
+		_ = controller.SetWriteDeadline(now.Add(uploadReadTimeout + uploadAnswerTimeout))
+	}
+	registered.handler(&request.Requestbase{W: w, R: r})
+}
+
+// ServePreflight answers the question a browser asks before a request to this
+// route from another site: an OPTIONS request, which the http.ServeMux has no
+// route for. It goes through the route's middlewares, so the one with
+// middleware.Cors can answer it; the route's own handler never runs. The app
+// package calls it.
+func (registered *endpoint) ServePreflight(w http.ResponseWriter, r *http.Request) {
+	registered.handler(&request.Requestbase{W: w, R: r})
+}
+
+// withoutPreflight is the route's handler, which an OPTIONS request (see
+// ServePreflight) never gets to unless the route is for OPTIONS.
+func (router Route) withoutPreflight() request.Handler {
+	if router.httpType == http.MethodOptions {
+		return router.handler
+	}
+	return func(req *request.Requestbase) {
+		if req.R.Method == http.MethodOptions {
+			req.W.Header().Set("Allow", router.httpType)
+			http.Error(req.W, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		router.handler(req)
 	}
 }
 

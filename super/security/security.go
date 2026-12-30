@@ -96,6 +96,7 @@ func Logout(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.Csrf_token,
 		Value:    "",
+		Path:     "/",
 		Expires:  time.Now().Add(-time.Hour),
 		MaxAge:   -1,
 		HttpOnly: true,

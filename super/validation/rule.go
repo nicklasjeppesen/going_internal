@@ -16,13 +16,12 @@ type RuleConfig struct {
 
 var (
 	config     *RuleConfig
+	loadErr    error // why there is no config; kept, since it is only loaded once
 	configOnce sync.Once
 )
 
 // Load finds and loads rules.json from the project (singleton)
 func Load() (*RuleConfig, error) {
-	var loadErr error
-
 	configOnce.Do(func() {
 		path, err := findRulesFile()
 		if err != nil {

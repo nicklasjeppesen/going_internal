@@ -120,6 +120,13 @@ func getData(r *http.Request, w http.ResponseWriter, tmplView string, prop ...vi
 
 	consumed := addErrors(data, session)
 	consumed = addViewData(data, session, constants.Old) || consumed
+	if _, incomplete := session.Values[constants.OldIncomplete]; incomplete {
+		// A page that edits something shows the old input instead of the saved
+		// values when hasold is true. A text that had no room in the cookie would
+		// be an empty field there, and be saved as one.
+		data["has"+constants.Old] = false
+		delete(session.Values, constants.OldIncomplete)
+	}
 	consumed = addViewData(data, session, constants.Flash) || consumed
 
 	if consumed {

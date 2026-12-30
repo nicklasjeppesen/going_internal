@@ -1,10 +1,12 @@
 package response
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/gorilla/sessions"
 	"github.com/nicklasjeppesen/going_internal/super/constants"
@@ -243,15 +245,67 @@ func (c *Response) setSessionData(request *http.Request, w http.ResponseWriter) 
 	}
 
 	// Setting values old
-	session.Values[constants.Old] = parseValueToSessions(GetInputs(request))
+	inputs := GetInputs(request)
+	session.Values[constants.Old] = parseValueToSessions(inputs)
+	delete(session.Values, constants.OldIncomplete)
 
 	// Save the session with the error messages
-	err := session.Save(request, w)
-	if err != nil {
-		return err
+	save := func() error { return session.Save(request, w) }
+	err := save()
+	if err == nil {
+		return nil
 	}
-	return nil
 
+	// The cookie has no room for all of it. The messages matter most, so the
+	// longest texts of the form are left out first.
+	session.Values[constants.OldIncomplete] = "true"
+	err = saveShortest(session, constants.Old, inputs, save)
+	if err != nil && len(c.errorMessage) > 0 {
+		err = saveShortest(session, constants.Errors, c.errorMessage, save)
+	}
+	return err
+}
+
+// cookieRoom is more than the session cookie can hold: a browser takes 4096
+// bytes, and encrypting and signing makes 9 bytes into 16.
+const cookieRoom = 4096 * 9 / 16
+
+// saveShortest saves the session with as many of the values under name as there
+// is room for, the shortest first. A value is there whole or not at all: half a
+// text would look like what the user wrote.
+func saveShortest[T any](session *sessions.Session, name string, values map[string]T, save func() error) error {
+	sizes := make(map[string]int, len(values))
+	for field, value := range values {
+		sizes[field] = len(parseValueToSessions(map[string]T{field: value})) - 1 // without one of the braces
+	}
+	fields := slices.SortedFunc(maps.Keys(values), func(first, second string) int {
+		return cmp.Or(cmp.Compare(sizes[first], sizes[second]), cmp.Compare(first, second))
+	})
+
+	room := cookieRoom
+	for key, other := range session.Values {
+		if text, isText := other.(string); isText && key != name {
+			room -= len(text)
+		}
+	}
+	shortest := map[string]T{}
+	for _, field := range fields {
+		if room -= sizes[field]; room < 0 {
+			break
+		}
+		shortest[field] = values[field]
+	}
+
+	// What else the cookie holds takes a little room too, so a few more may have
+	// to go.
+	for {
+		session.Values[name] = parseValueToSessions(shortest)
+		err := save()
+		if err == nil || len(shortest) == 0 {
+			return err
+		}
+		delete(shortest, fields[len(shortest)-1])
+	}
 }
 
 func parseValueToSessions(value any) string {

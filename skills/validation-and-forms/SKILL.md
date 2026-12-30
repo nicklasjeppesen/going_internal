@@ -24,6 +24,9 @@ type PostForm struct {
 - The action takes `r RequestBody[forms.PostForm]`, calls `r.Validate()` and, when `result.HasError`, answers
   `Response.WithErrors(result.Errors).Back()` (a form) or 422 JSON (a fetch call). Then it hands `r.Body` to the
   model, which never re-checks it.
+- A value that doesn't fit its field ("abc" in an `int64`) never reaches the action: Going sends a browser back to the
+  form with the error at the field and the old input, together with the form's other errors, and answers a fetch call
+  422 with `{"errors": {…}}`. The messages are those of the rules `numeric`, `boolean` and `datetime` in `rules.json`.
 - **Never validate into a row** (`RequestBody[db.User]`): validate into a form and let the model copy the allowed
   fields, so a request can't set columns it shouldn't.
 - **Controllers never trim input**: write a rule that rejects blank text (e.g. a custom `filled` rule that trims

@@ -27,3 +27,4 @@ const Session_info = "session_info"
 const Errors = "errors"
 const Flash = "flash"
 const Old = "old"
+const OldIncomplete = "old_incomplete" // set when some of the old input had no room in the cookie
