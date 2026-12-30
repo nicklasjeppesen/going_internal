@@ -143,6 +143,7 @@ func migrate(ctx context.Context, database *sql.DB, createTable, folder string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = withoutAnswerLimit(ctx) // making an index on a large table takes the time it takes
 	connection, err := database.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("connect to the database: %w", err)

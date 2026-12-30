@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/lib/pq"
 )
@@ -32,7 +33,12 @@ var errReading = errors.New("postgres: the rows of another query are still being
 // postgresConnector opens the connections of a pool.
 type postgresConnector struct {
 	connectionString string
-	changes          atomic.Int64 // how many times a prepared query was refused
+	changes          atomic.Int64  // how many times a prepared query was refused
+	answerLimit      time.Duration // how long the database may take to answer, or 0 for no limit
+}
+
+func newPostgresConnector(connectionString string) *postgresConnector {
+	return &postgresConnector{connectionString: connectionString, answerLimit: answerLimit()}
 }
 
 func (connector *postgresConnector) Driver() driver.Driver { return pq.Driver{} }
@@ -94,7 +100,7 @@ func (conn *postgresConn) QueryContext(ctx context.Context, query string, args [
 	if err := conn.isFree(); err != nil {
 		return nil, err
 	}
-	finish := conn.watch(ctx)
+	ctx, finish := conn.watch(ctx)
 	statement, err := conn.statement(ctx, query, args)
 	if err != nil {
 		return nil, finish(err)
@@ -114,7 +120,7 @@ func (conn *postgresConn) ExecContext(ctx context.Context, query string, args []
 	if err := conn.isFree(); err != nil {
 		return nil, err
 	}
-	finish := conn.watch(ctx)
+	ctx, finish := conn.watch(ctx)
 	statement, err := conn.statement(ctx, query, args)
 	if err != nil {
 		return nil, finish(err)
@@ -137,7 +143,7 @@ func (conn *postgresConn) PrepareContext(ctx context.Context, query string) (dri
 	if start := strings.TrimSpace(query); len(start) >= 4 && strings.EqualFold(start[:4], "COPY") {
 		conn.isCopying = true
 	}
-	finish := conn.watch(ctx)
+	ctx, finish := conn.watch(ctx)
 	statement, err := conn.pqConn.PrepareContext(ctx, query)
 	return statement, finish(err)
 }

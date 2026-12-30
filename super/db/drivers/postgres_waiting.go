@@ -7,18 +7,33 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/nicklasjeppesen/going_internal/super/constants"
 
 	"github.com/lib/pq"
 )
 
-// When ctx is done, the pq driver asks the database to stop the query, and then
-// waits until it answers. A database that hangs, or a network that is gone,
-// never does, so a request with a time limit could wait for ever. So here the
-// connection itself gets a deadline then, and it isn't used again.
+// The pq driver waits for an answer from the database for as long as it takes. A
+// database that hangs, or a network that is gone, never answers, and then the
+// request would wait for ever. So here waiting has an end:
+//
+//   - When ctx is done, the pq driver asks the database to stop the query and waits
+//     until it has. The connection itself gets a deadline then, so that ends too.
+//   - When ctx has no deadline of its own, the database has answerLimit to answer.
+//     It is the time without a word from it that counts, so many rows that are
+//     read slowly are fine.
+//
+// The connection isn't used again after either of them.
 
 const (
+	// defaultAnswerLimit is for DB_ANSWER_TIMEOUT_MS when it is empty.
+	defaultAnswerLimit = 30 * time.Second
+
 	// stopWait is how long a query that is given up may wait for the database to
 	// say that it has stopped, which it normally does at once. It is also how long
 	// asking it may take: the pq driver waits for that too.
@@ -29,50 +44,110 @@ const (
 	connectWait = 30 * time.Second
 )
 
-// watch makes the connection stop waiting for the database when ctx is done. Call
-// finish with the error of the query when the database has answered.
-func (conn *postgresConn) watch(ctx context.Context) (finish func(error) error) {
+func answerLimit() time.Duration {
+	milliseconds, err := strconv.Atoi(strings.TrimSpace(os.Getenv(constants.DB_ANSWER_TIMEOUT_MS)))
+	if err != nil || milliseconds < 0 {
+		return defaultAnswerLimit
+	}
+	return time.Duration(milliseconds) * time.Millisecond
+}
+
+// noAnswer is the error when the database hasn't answered within limit.
+type noAnswer struct{ limit time.Duration }
+
+func (err noAnswer) Error() string {
+	return fmt.Sprintf("postgres: no answer within %s (%s)", err.limit, constants.DB_ANSWER_TIMEOUT_MS)
+}
+
+func (err noAnswer) Unwrap() error { return context.DeadlineExceeded }
+
+type withoutLimit struct{}
+
+// withoutAnswerLimit is ctx for what may take as long as it takes.
+func withoutAnswerLimit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutLimit{}, true)
+}
+
+// watch makes the connection stop waiting for the database when ctx is done, or
+// when the database is silent for too long. Give the query the ctx it returns,
+// and call finish with its error when the database has answered.
+func (conn *postgresConn) watch(ctx context.Context) (_ context.Context, finish func(error) error) {
+	silent := func(error) {}
+	if limit := conn.connector.answerLimit; limit > 0 && ctx.Value(withoutLimit{}) == nil {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			ctx, silent = context.WithCancelCause(ctx)
+			conn.socket.onSilence(limit, func() { silent(noAnswer{limit}) })
+		}
+	}
 	if ctx.Done() == nil {
-		return func(err error) error { return err }
+		return ctx, func(err error) error { return err }
 	}
 	stop := context.AfterFunc(ctx, func() { conn.socket.giveUp(stopWait) })
-	return func(err error) error {
+	return ctx, func(err error) error {
+		conn.socket.onSilence(0, nil)
 		if !stop() {
 			conn.stopped = ctx.Err() // it has a deadline now
 		}
-		return whyGivenUp(ctx, err)
+		err = whyGivenUp(ctx, err)
+		silent(nil) // the query is over, so this only lets go of ctx
+		return err
 	}
 }
 
-// whyGivenUp is err, or why ctx is done when err only says that the deadline of
-// the connection has passed.
+// whyGivenUp is err, or why ctx is done when that is what err comes from.
 func whyGivenUp(ctx context.Context, err error) error {
-	if err != nil && ctx.Err() != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	if silence, ok := errors.AsType[noAnswer](context.Cause(ctx)); ok {
+		return silence
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return ctx.Err()
 	}
 	return err
 }
 
+// answer runs work, which asks the database for something and doesn't take a ctx.
+func (conn *postgresConn) answer(ctx context.Context, work func() error) error {
+	_, finish := conn.watch(ctx)
+	return finish(work())
+}
+
 func (conn *postgresConn) Ping(ctx context.Context) error {
-	finish := conn.watch(ctx)
+	ctx, finish := conn.watch(ctx)
 	return finish(conn.pqConn.Ping(ctx))
 }
 
-// BeginTx watches ctx until the transaction is over, for the pq driver waits for
-// the answer to BEGIN, COMMIT and ROLLBACK without looking at it.
+// BeginTx watches ctx until the transaction is over. BEGIN, COMMIT and ROLLBACK
+// also have to be answered in time, but the app may take the time it needs
+// between its queries.
 func (conn *postgresConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
-	finish := conn.watch(ctx)
-	tx, err := conn.pqConn.BeginTx(ctx, options)
+	stop := context.AfterFunc(ctx, func() { conn.socket.giveUp(stopWait) })
+	tx := &postgresTx{conn: conn, ctx: ctx, stop: stop}
+	err := conn.answer(ctx, func() (err error) {
+		tx.tx, err = conn.pqConn.BeginTx(ctx, options)
+		return err
+	})
 	if err != nil {
-		return nil, finish(err)
+		tx.over()
+		return nil, err
 	}
-	return &postgresTx{tx: tx, conn: conn, finish: finish}, nil
+	return tx, nil
 }
 
 type postgresTx struct {
-	tx     driver.Tx
-	conn   *postgresConn
-	finish func(error) error
+	tx   driver.Tx
+	conn *postgresConn
+	ctx  context.Context
+	stop func() bool
+}
+
+// over is when ctx has nothing more to do with the connection.
+func (tx *postgresTx) over() {
+	if !tx.stop() {
+		tx.conn.stopped = tx.ctx.Err()
+	}
 }
 
 // Commit doesn't begin on a connection with a deadline: it could run out while
@@ -82,10 +157,14 @@ func (tx *postgresTx) Commit() error {
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.finish(tx.tx.Commit())
+	defer tx.over()
+	return tx.conn.answer(tx.ctx, tx.tx.Commit)
 }
 
-func (tx *postgresTx) Rollback() error { return tx.finish(tx.tx.Rollback()) }
+func (tx *postgresTx) Rollback() error {
+	defer tx.over()
+	return tx.conn.answer(tx.ctx, tx.tx.Rollback)
+}
 
 // ─── The connection itself ───────────────────────────────────────────────────
 
@@ -96,6 +175,35 @@ type postgresSocket struct {
 	mutex  sync.Mutex
 	socket net.Conn
 	isOpen bool // the database has answered, so what is opened now is to stop a query
+
+	silence atomic.Pointer[silence]
+}
+
+// silence is what to do when the database says nothing for limit.
+type silence struct {
+	limit time.Duration
+	then  func()
+}
+
+func (socket *postgresSocket) onSilence(limit time.Duration, then func()) {
+	if then == nil {
+		socket.silence.Store(nil)
+		return
+	}
+	socket.silence.Store(&silence{limit, then})
+}
+
+// postgresLine is the network connection as the pq driver reads from it.
+type postgresLine struct {
+	net.Conn
+	socket *postgresSocket
+}
+
+func (line *postgresLine) Read(into []byte) (int, error) {
+	if silence := line.socket.silence.Load(); silence != nil {
+		defer time.AfterFunc(silence.limit, silence.then).Stop()
+	}
+	return line.Conn.Read(into)
 }
 
 func dialPostgres(ctx context.Context, connectionString string) (driver.Conn, *postgresSocket, error) {
@@ -151,7 +259,7 @@ func (socket *postgresSocket) DialContext(ctx context.Context, network, address 
 	if ctx.Err() != nil { // giveUp may have been here before there was a socket
 		return opened, opened.SetDeadline(time.Now())
 	}
-	return opened, nil
+	return &postgresLine{Conn: opened, socket: socket}, nil
 }
 
 // DialTimeout is only here because pq.Dialer has it: the pq driver uses DialContext.

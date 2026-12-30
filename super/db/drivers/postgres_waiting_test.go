@@ -6,10 +6,13 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nicklasjeppesen/going_internal/super/constants"
 )
 
 // silentServer takes connections and never answers.
@@ -229,4 +232,166 @@ func TestPostgresAnswersAfterItWasGivenUp(t *testing.T) {
 		}
 		wantSize(t, pool, "one", "1")
 	}
+}
+
+// ─── A database that takes too long to answer ────────────────────────────────
+
+const answerWithin = 300 * time.Millisecond
+
+func wantNoAnswer(t *testing.T, work func() error) {
+	t.Helper()
+	begun := time.Now()
+	err := work()
+	if silence := (noAnswer{}); !errors.As(err, &silence) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the error is %v, want one that says there was no answer", err)
+	}
+	if took := time.Since(begun); took < answerWithin || took > answerWithin+stopWait+time.Second {
+		t.Errorf("it took %s", took)
+	}
+}
+
+func TestPostgresGivesUpWhenThereIsNoAnswer(t *testing.T) {
+	t.Setenv(constants.DB_ANSWER_TIMEOUT_MS, "300")
+	background := context.Background()
+	for name, work := range map[string]func(*sql.DB, func()) error{
+		"a query": func(pool *sql.DB, hang func()) error {
+			hang()
+			var size int
+			return pool.QueryRow(sizeOf, "one").Scan(&size)
+		},
+		"a request": func(pool *sql.DB, hang func()) error {
+			ctx, cancel := context.WithCancel(background)
+			defer cancel()
+			hang()
+			_, err := pool.ExecContext(ctx, `UPDATE statement_test SET size = $1`, 9)
+			return err
+		},
+		"BEGIN": func(pool *sql.DB, hang func()) error {
+			hang()
+			_, err := pool.Begin()
+			return err
+		},
+		"COMMIT": func(pool *sql.DB, hang func()) error {
+			tx, err := pool.Begin()
+			if err != nil {
+				return err
+			}
+			hang()
+			return tx.Commit()
+		},
+		"rows": func(pool *sql.DB, hang func()) error {
+			rows, err := pool.Query(`SELECT n, repeat('x', 1000) FROM generate_series(1, 100000) n`)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			hang()
+			for rows.Next() {
+			}
+			return rows.Err()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool, between := linkedPool(t)
+			for range 3 {
+				wantSize(t, pool, "one", "1")
+			}
+			wantNoAnswer(t, func() error { return work(pool, between.hang) })
+			if used := pool.Stats().InUse; used != 0 {
+				t.Errorf("%d connections are still in use", used)
+			}
+		})
+	}
+}
+
+// A query that waits for a lock is stopped in the database too: it must not
+// change the row later, when the app has said that it failed.
+func TestPostgresStopsAQueryThatTakesTooLong(t *testing.T) {
+	t.Setenv(constants.DB_ANSWER_TIMEOUT_MS, "300")
+	pool := postgresPool(t, "")
+	pool.SetMaxOpenConns(3)
+	holder, err := pool.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, holder, `UPDATE statement_test SET size = 1 WHERE name = 'one'`)
+	for range 3 { // also when it is prepared
+		wantNoAnswer(t, func() error {
+			_, err := pool.Exec(`UPDATE statement_test SET size = $1 WHERE name = 'one'`, 99)
+			return err
+		})
+	}
+	if err := holder.Commit(); err != nil {
+		t.Error(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	wantSize(t, pool, "one", "1")
+}
+
+func TestPostgresWaitsWhenItShould(t *testing.T) {
+	const slow = `SELECT pg_sleep(0.7)`
+	t.Setenv(constants.DB_ANSWER_TIMEOUT_MS, "300")
+	pool := postgresPool(t, "")
+	t.Run("ctx has its own limit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.ExecContext(ctx, slow); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("a migration", func(t *testing.T) {
+		if _, err := pool.ExecContext(withoutAnswerLimit(context.Background()), slow); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("the app takes its time", func(t *testing.T) {
+		tx, err := pool.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tx.Query(`SELECT n, repeat('x', 1000) FROM generate_series(1, 2000) n`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for ; rows.Next(); count++ {
+			if count == 5 || count == 1500 {
+				time.Sleep(2 * answerWithin)
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil || count != 2000 {
+			t.Errorf("read %d rows: %v", count, err)
+		}
+		time.Sleep(2 * answerWithin)
+		run(t, tx, `UPDATE statement_test SET size = 3 WHERE name = 'one'`)
+		if err := tx.Commit(); err != nil {
+			t.Error(err)
+		}
+		wantSize(t, pool, "one", "3")
+	})
+}
+
+func TestAnswerLimit(t *testing.T) {
+	for text, want := range map[string]time.Duration{"": defaultAnswerLimit, "0": 0, " 1500 ": 1500 * time.Millisecond, "-1": defaultAnswerLimit, "x": defaultAnswerLimit} {
+		t.Setenv(constants.DB_ANSWER_TIMEOUT_MS, text)
+		if got := answerLimit(); got != want {
+			t.Errorf("answerLimit with %q = %s, want %s", text, got, want)
+		}
+	}
+}
+
+func TestPostgresMigrationsHaveNoLimit(t *testing.T) {
+	t.Setenv(constants.DB_ANSWER_TIMEOUT_MS, "300")
+	postgresPool(t, "")
+	folder := t.TempDir()
+	if err := os.WriteFile(filepath.Join(folder, "20260101000000_slow.sql"), []byte(`SELECT pg_sleep(0.7); CREATE TABLE statement_migrated (id INTEGER)`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	database := newPostgresDB(context.Background(), os.Getenv("GOING_TEST_POSTGRES"))
+	pool := database.Open(database.connectionString)
+	run(t, pool, `DROP TABLE IF EXISTS statement_migrated, migrations`)
+	if err := database.Migrate(folder); err != nil {
+		t.Error(err)
+	}
+	run(t, pool, `DROP TABLE statement_migrated, migrations`)
 }

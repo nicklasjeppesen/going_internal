@@ -68,7 +68,7 @@ func sharedPool(driverName, connectionString string) *sql.DB {
 
 func openPool(driverName, connectionString string) (*sql.DB, error) {
 	if driverName == "postgres" {
-		return sql.OpenDB(&postgresConnector{connectionString: connectionString}), nil
+		return sql.OpenDB(newPostgresConnector(connectionString)), nil
 	}
 	return sql.Open(driverName, connectionString)
 }

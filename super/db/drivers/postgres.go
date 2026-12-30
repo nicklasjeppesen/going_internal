@@ -48,7 +48,11 @@ func CreatePostgressDB(ctx context.Context) types.DBCreator {
 	var user = util.GetEnv(constants.DB_USER, "")
 	var password = util.GetEnv(constants.DB_PASS, "")
 	var dbname = util.GetEnv(constants.DB_DATABASE, "")
-	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=disable", host, quoted(user), quoted(password), quoted(dbname))
+	ConnectionString := fmt.Sprintf("host=%s user=%s password=%s dbname=%s sslmode=%s", host, quoted(user), quoted(password), quoted(dbname),
+		quoted(util.GetEnv(constants.DB_SSLMODE, "disable")))
+	if authority := util.GetEnv(constants.DB_SSLROOTCERT, ""); authority != "" {
+		ConnectionString += " sslrootcert=" + quoted(authority)
+	}
 	if port := util.GetEnv(constants.DB_PORT, ""); port != "" {
 		// First, so it doesn't replace a port written in DB_HOST ("db port=5433"),
 		// which was the way to choose one when DB_PORT wasn't read.
