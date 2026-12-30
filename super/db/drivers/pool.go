@@ -52,6 +52,9 @@ func sharedPool(driverName, connectionString string) *sql.DB {
 		maxConns := max(16, 4*runtime.GOMAXPROCS(0))
 		db.SetMaxOpenConns(maxConns)
 		db.SetMaxIdleConns(maxConns)
+		if line := newSQLiteLine(db, connectionString); line != nil {
+			sqliteLines.Store(db, line)
+		}
 	}
 
 	if driverName == "postgres" {
@@ -60,6 +63,7 @@ func sharedPool(driverName, connectionString string) *sql.DB {
 	}
 
 	if existing, loaded := pools.LoadOrStore(key, db); loaded {
+		sqliteLines.Delete(db)
 		db.Close() // another goroutine won the race; use its pool
 		return existing.(*sql.DB)
 	}
@@ -80,6 +84,7 @@ func openPool(driverName, connectionString string) (*sql.DB, error) {
 func ResetPools() {
 	pools.Range(func(key, db any) bool {
 		db.(*sql.DB).Close()
+		sqliteLines.Delete(db)
 		pools.Delete(key)
 		return true
 	})

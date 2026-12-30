@@ -66,6 +66,11 @@ func transactionOn(ctx context.Context, pool *sql.DB, fn func(ctx context.Contex
 		return fn(ctx)
 	}
 
+	done, err := drivers.TakeTurn(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("db: begin transaction: %w", err)
+	}
+	defer done()
 	tx, err := pool.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("db: begin transaction: %w", err)
@@ -87,6 +92,7 @@ func transactionOn(ctx context.Context, pool *sql.DB, fn func(ctx context.Contex
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit transaction: %w", err)
 	}
+	done() // what runs now may write too
 	for _, f := range afterCommit {
 		f()
 	}

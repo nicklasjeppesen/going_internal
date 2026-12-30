@@ -404,6 +404,11 @@ func (statement *statement) updateSQL(columns []string, values []any) (string, [
 // lost without a word.
 func updateRows(ctx context.Context, _db types.DBTX, table, query string, parameters []any) error {
 	defer logging.Query(ctx, time.Now(), query)
+	done, err := TakeTurn(ctx, _db)
+	if err != nil {
+		return fmt.Errorf("update %s: %w", table, err)
+	}
+	defer done()
 	result, err := _db.ExecContext(ctx, query, parameters...)
 	if err != nil {
 		return fmt.Errorf("update %s: %w", table, err)

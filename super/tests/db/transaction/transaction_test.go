@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/nicklasjeppesen/going_internal/super/db"
+	"github.com/nicklasjeppesen/going_internal/super/db/drivers"
 	. "github.com/nicklasjeppesen/going_internal/super/tests/db/shared"
 	model "github.com/nicklasjeppesen/going_internal/super/tests/db/shared/models"
 	schema "github.com/nicklasjeppesen/going_internal/super/tests/db/shared/schema"
@@ -282,5 +284,38 @@ func TestTheModelsTransactionLeavesTheOuterOneToDecide(t *testing.T) {
 	}
 	if n := users(t, database, "inner"); n != 0 {
 		t.Fatalf("the outer rollback must undo the inner one, found %d", n)
+	}
+}
+
+// A transaction has the turn to write until it is over, however it ends, and
+// what runs after the commit can write.
+func TestATransactionGivesItsTurnToTheNext(t *testing.T) {
+	setup(t)
+	ctx := context.Background()
+	write := func(ctx context.Context) error {
+		done, err := drivers.TakeTurn(ctx, db.Conn(ctx))
+		if err != nil {
+			return err
+		}
+		defer done()
+		_, err = db.Conn(ctx).ExecContext(ctx, db.Rebind("INSERT INTO users (name, age) VALUES (?, ?)"), "turn", 1)
+		return err
+	}
+	begun := time.Now()
+	_ = db.Transaction(ctx, func(context.Context) error { return errStop })
+	func() {
+		defer func() { _ = recover() }()
+		_ = db.Transaction(ctx, func(context.Context) error { panic("stop") })
+	}()
+	var afterCommit error
+	err := db.Transaction(ctx, func(tx context.Context) error {
+		db.AfterCommit(tx, func() { afterCommit = write(ctx) })
+		return db.Transaction(tx, write)
+	})
+	if err := errors.Join(err, afterCommit, write(ctx)); err != nil {
+		t.Error(err)
+	}
+	if took := time.Since(begun); took > 2*time.Second {
+		t.Errorf("somebody waited for a turn that was never given back: %s", took)
 	}
 }

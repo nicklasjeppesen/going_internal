@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nicklasjeppesen/going_internal/super/db"
+	"github.com/nicklasjeppesen/going_internal/super/db/drivers"
 	"github.com/nicklasjeppesen/going_internal/super/events"
 )
 
@@ -76,7 +78,7 @@ func (r *Relay) distribute(ctx context.Context, e storedEvent) error {
 			}
 		}
 		now := stamp(time.Now())
-		_, err = db.Conn(ctx).ExecContext(ctx, db.Rebind(`UPDATE domain_events SET published_at = ?, claimed_at = '',
+		_, err = write(ctx, db.Rebind(`UPDATE domain_events SET published_at = ?, claimed_at = '',
 			attempts = attempts + 1, last_error = '', updated_at = ? WHERE id = ?`), now, now, e.id)
 		return err
 	})
@@ -172,7 +174,7 @@ func (r *Relay) deliverInTx(ctx context.Context, d delivery) error {
 // was given up).
 func markDelivered(ctx context.Context, id int64, lastError string) error {
 	now := stamp(time.Now())
-	_, err := db.Conn(ctx).ExecContext(ctx, db.Rebind(`UPDATE event_deliveries SET delivered_at = ?, claimed_at = '',
+	_, err := write(ctx, db.Rebind(`UPDATE event_deliveries SET delivered_at = ?, claimed_at = '',
 		attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`), now, lastError, now, id)
 	return err
 }
@@ -231,11 +233,23 @@ func pendingDeliveries(ctx context.Context) ([]delivery, error) {
 	return out, rows.Err()
 }
 
+// write runs a query that changes something: in the transaction ctx carries, or
+// else when it is its turn to write.
+func write(ctx context.Context, query string, arguments ...any) (sql.Result, error) {
+	conn := db.Conn(ctx)
+	done, err := drivers.TakeTurn(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return conn.ExecContext(ctx, query, arguments...)
+}
+
 // claim takes the row id in table, so no other process works on it at the
 // same time. It is a conditional UPDATE: only the process that changed the
 // row has it.
 func claim(ctx context.Context, table string, id int64) bool {
-	res, err := db.Pool().ExecContext(ctx, db.Rebind(`UPDATE `+table+` SET claimed_at = ? WHERE id = ? AND claimed_at = ''`), stamp(time.Now()), id)
+	res, err := write(db.WithoutTx(ctx), db.Rebind(`UPDATE `+table+` SET claimed_at = ? WHERE id = ? AND claimed_at = ''`), stamp(time.Now()), id)
 	if err != nil {
 		return false
 	}
@@ -245,7 +259,7 @@ func claim(ctx context.Context, table string, id int64) bool {
 
 // failed frees the row id in table with err for the next try.
 func failed(ctx context.Context, table string, id int64, err error) {
-	if _, dbErr := db.Pool().ExecContext(ctx, db.Rebind(`UPDATE `+table+` SET claimed_at = '', attempts = attempts + 1,
+	if _, dbErr := write(db.WithoutTx(ctx), db.Rebind(`UPDATE `+table+` SET claimed_at = '', attempts = attempts + 1,
 		last_error = ?, updated_at = ? WHERE id = ?`), err.Error(), stamp(time.Now()), id); dbErr != nil {
 		slog.Error("outbox: could not record a failure", "table", table, "id", id, "error", dbErr)
 	}

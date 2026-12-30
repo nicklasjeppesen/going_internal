@@ -254,6 +254,11 @@ func (parent *SQLite) Save_(_db types.DBTX, columns []string, values []any, retu
 	)
 
 	defer logging.Query(parent.ctx, time.Now(), query)
+	done, err := TakeTurn(parent.ctx, _db)
+	if err != nil {
+		return nil, fmt.Errorf("insert into %s: %w", parent.table, err)
+	}
+	defer done()
 	if len(returningValues) == 0 {
 		// Without RETURNING, use Exec instead of QueryRow
 		if _, err := _db.ExecContext(parent.ctx, query, values...); err != nil {
@@ -348,6 +353,11 @@ func (parent *SQLite) Delete_(_db types.DBTX, id any) error {
 	}
 	query := parent.deleteSQL()
 	defer logging.Query(parent.ctx, time.Now(), query)
+	done, err := TakeTurn(parent.ctx, _db)
+	if err != nil {
+		return fmt.Errorf("delete from %s: %w", parent.table, err)
+	}
+	defer done()
 	if _, err := _db.ExecContext(parent.ctx, query, parent.Params...); err != nil {
 		return fmt.Errorf("delete from %s: %w", parent.table, err)
 	}

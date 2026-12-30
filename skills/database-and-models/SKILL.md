@@ -154,6 +154,9 @@ func (user *User) BeforeSave(ctx context.Context) error {
   transaction**, with the transaction's ctx.
 - **Never write on `db.Pool()` inside a transaction** (SQLite's one writer would wait on itself), and never use the ctx
   from outside it: that takes one more connection, and when all of them are taken like that, the app waits on itself.
+- **On SQLite those who write stand in line**, one at a time, and a transaction has its turn until it is over. Keep mail,
+  outside requests and other slow work out of it: after 5 seconds the others fail with "database is locked". Raw SQL that
+  changes something goes in a `db.Transaction` too, since on its own it doesn't stand in the line and can wait long.
 - **A new value that depends on the old one** (`Stock--`, a balance, "is there room for one more") needs
   `.LockForUpdate()` on the read, inside a transaction, on PostgreSQL. Without it two at once read the same value, and one
   of the changes is lost. `Update()` only keeps changes to different columns apart. Lock several rows in the same order

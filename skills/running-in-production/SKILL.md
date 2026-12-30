@@ -32,6 +32,8 @@ Going's docs: `.agents/skills/writing-going-apps/scripts/going-docs.sh app`.
   in local time (they are read in UTC) and to run a job at a local time.
 - Keep the database and uploads in a mounted data folder (e.g. `DATA_DIR=/data`, `DB_PATH`, `UPLOAD_DIR`), with
   SQLite in WAL mode and a busy timeout (`?_journal_mode=WAL&_busy_timeout=5000`).
+  The `-wal` file beside the database belongs to it: never delete it, and copy both. Going empties it at 16 MB, but not
+  while somebody reads for a long time.
 - **PostgreSQL** is `DB_CONNECTION=Postgres` (capital P) with `DB_HOST`, `DB_PORT` (5432 when empty), `DB_USER`, `DB_PASS`
   and `DB_DATABASE`. Without `DB_SSLMODE` Going connects without TLS, which is only for a private network.
   Over any other set `DB_SSLMODE=verify-full`, and `DB_SSLROOTCERT` to the provider's certificate file when it isn't signed
