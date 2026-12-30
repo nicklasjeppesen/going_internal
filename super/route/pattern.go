@@ -1,6 +1,7 @@
 package route
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -50,6 +51,32 @@ func compile(path string) *pattern {
 // Fields are the placeholder names of a path pattern, in order. A wildcard
 // "{path...}" is the field "path"; the end marker "{$}" is not a field.
 func Fields(path string) []string { return compile(path).fields }
+
+// checkValues reports a value that would make the link lead to another address
+// than the route's. A browser takes "." and ".." between two slashes as "here"
+// and "up", also when they are escaped, and two slashes in front as the address
+// of another site.
+func (compiled *pattern) checkValues(values map[string]string) error {
+	for index, part := range compiled.parts {
+		if part.field == "" {
+			continue
+		}
+		value := values[part.field]
+		segments := []string{value}
+		if part.wildcard {
+			segments = strings.Split(value, "/")
+		}
+		for _, segment := range segments {
+			if segment == "." || segment == ".." {
+				return fmt.Errorf("route %s: {%s} is %q, and %q leads to another address", compiled.path, part.field, value, segment)
+			}
+		}
+		if part.wildcard && index == 1 && compiled.parts[0].text == "/" && strings.HasPrefix(value, "/") {
+			return fmt.Errorf("route %s: {%s} is %q, and the slash in front leads to another site", compiled.path, part.field, value)
+		}
+	}
+	return nil
+}
 
 // build joins the parts with the values, path-escaped. A wildcard keeps its
 // slashes; every segment of it is escaped on its own.

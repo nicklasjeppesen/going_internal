@@ -48,6 +48,11 @@ func decodeFormBody(r *http.Request, target any) error {
 	if err := r.ParseForm(); err != nil {
 		return err
 	}
+	// ParseForm only gives its error the first time. Something before the
+	// action, such as a RateLimit by a form value, may have read the form.
+	if err := bodyError(r); err != nil {
+		return err
+	}
 
 	return decodeForm(r, target)
 }

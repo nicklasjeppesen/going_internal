@@ -165,6 +165,12 @@ Release notes from earlier upgrades:
     for a fetch call. It sent everyone back to the page they came from before;
   - code that shows the 400 text for a wrong number in a form: see `validation-and-forms`;
   - `CsrfCookieMiddleware` is no longer needed for `Path=/`, only for a cookie that lasts longer than an hour.
+- v0.1.31: small fixes. `/assets/` doesn't list its folders, `MaxBody` over 10 MB is also for forms without files, and
+  factories in the container that `Resolve` each other panic with the chain, where the app hung. To check in the app:
+  - a body over the limit is 413 from an action too, where it was 400. When something before the action had read the form
+    (`RateLimit` by a form value), the action ran with an empty one;
+  - `.` and `..` as a value in `route.URL`, `route.MustURL`, `RedirectRoute` and `{{route …}}` are errors, and so is a
+    slash in front of the value of `/{path...}`. Handle the error of `route.URL` where the value is from the user.
 
 ## 5. Verify
 

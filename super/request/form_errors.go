@@ -26,8 +26,13 @@ func (formErrors) Error() string { return "a value in the form doesn't fit its f
 // A form with a wrong value goes back to its page with the message at the field
 // and the old input, as Response.WithErrors(…).Back() does. A caller that isn't a
 // browser showing a page (fetch, an API client) gets 422 and {"errors": {…}}.
-// Everything else is 400.
+// A body over the limit is 413, and everything else is 400.
 func answerBadInput(err error, w http.ResponseWriter, r *http.Request) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 	var problems formErrors
 	if !errors.As(err, &problems) {
 		http.Error(w, err.Error(), http.StatusBadRequest)

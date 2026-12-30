@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nicklasjeppesen/going_internal/super/customrouter"
 )
@@ -165,5 +166,152 @@ func TestLoaderGetsAutowiredDependencies(t *testing.T) {
 	c := customrouter.ResolveDependencies(container, &notifierController{}).(*notifierController)
 	if c.notifier.Repo().Store().dsn != "loader" {
 		t.Fatalf("Loader: %+v", c.notifier)
+	}
+}
+
+// inTime fails the test when call hangs. It gives what call panicked with, or
+// nil.
+func inTime(t *testing.T, call func()) any {
+	t.Helper()
+	ended := make(chan any, 1)
+	go func() {
+		defer func() { ended <- recover() }()
+		call()
+	}()
+	select {
+	case recovered := <-ended:
+		return recovered
+	case <-time.After(5 * time.Second):
+		t.Fatal("it hangs")
+		return nil
+	}
+}
+
+// A factory that asks the container itself isn't found by the check of the
+// parameters. Two that asked for each other waited forever, and so did the app
+// when it started.
+func TestFactoriesThatResolveEachOtherPanic(t *testing.T) {
+	const cycle = "dependency cycle: customrouter.cycleA → customrouter.cycleB → customrouter.cycleA"
+	for name, testCase := range map[string]struct {
+		register func(container *customrouter.Container)
+		want     string
+	}{
+		"two": {func(container *customrouter.Container) {
+			container.Register(func() cycleA { customrouter.Resolve[cycleB](container); return nil })
+			container.Register(func() cycleB { customrouter.Resolve[cycleA](container); return nil })
+		}, cycle},
+		"a parameter and Resolve": {func(container *customrouter.Container) {
+			container.Register(func(cycleB) cycleA { return nil })
+			container.Register(func() cycleB { customrouter.Resolve[cycleA](container); return nil })
+		}, cycle},
+		"itself": {func(container *customrouter.Container) {
+			container.Register(func() cycleA { return customrouter.Resolve[cycleA](container) })
+		}, "dependency cycle: customrouter.cycleA → customrouter.cycleA"},
+		"further in": {func(container *customrouter.Container) {
+			container.Register(func() cycleC { customrouter.Resolve[cycleA](container); return nil })
+			container.Register(func() cycleA { customrouter.Resolve[cycleB](container); return nil })
+			container.Register(func() cycleB { customrouter.Resolve[cycleA](container); return nil })
+		}, cycle},
+	} {
+		t.Run(name, func(t *testing.T) {
+			container := customrouter.NewContainer().Register(func() *store { return &store{dsn: "still works"} })
+			testCase.register(container)
+			for range 2 { // the second time gives the same message
+				recovered := inTime(t, func() {
+					if name == "further in" {
+						customrouter.Resolve[cycleC](container)
+					}
+					customrouter.Resolve[cycleA](container)
+				})
+				if message := fmt.Sprint(recovered); !strings.HasSuffix(message, testCase.want) {
+					t.Fatalf("panic %q, want %q", message, testCase.want)
+				}
+			}
+			if recovered := inTime(t, func() { customrouter.Resolve[*store](container) }); recovered != nil {
+				t.Fatalf("the rest of the container: %v", recovered)
+			}
+		})
+	}
+}
+
+// The same mistake, where each of two requests builds one of them and waits for
+// the other's.
+func TestFactoriesThatResolveEachOtherInTwoGoroutines(t *testing.T) {
+	container := customrouter.NewContainer()
+	var both sync.WaitGroup // until both factories are running
+	both.Add(2)
+	var startedA, startedB sync.Once
+	container.Register(func() cycleA {
+		startedA.Do(both.Done)
+		both.Wait()
+		customrouter.Resolve[cycleB](container)
+		return nil
+	})
+	container.Register(func() cycleB {
+		startedB.Do(both.Done)
+		both.Wait()
+		customrouter.Resolve[cycleA](container)
+		return nil
+	})
+
+	messages := make(chan string, 2)
+	resolve := func(call func()) {
+		defer func() { messages <- fmt.Sprint(recover()) }()
+		call()
+	}
+	go resolve(func() { customrouter.Resolve[cycleA](container) })
+	go resolve(func() { customrouter.Resolve[cycleB](container) })
+	for range 2 {
+		select {
+		case message := <-messages:
+			if !strings.Contains(message, "dependency cycle: ") {
+				t.Errorf("panic %q", message)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("they hang")
+		}
+	}
+}
+
+// Waiting for what another goroutine is building is not a cycle.
+func TestWaitingForAnotherGoroutineIsNotACycle(t *testing.T) {
+	container := customrouter.NewContainer()
+	building, finish := make(chan struct{}), make(chan struct{})
+	var built atomic.Int32
+	container.Register(func() *store {
+		built.Add(1)
+		close(building)
+		<-finish
+		return &store{dsn: "slow"}
+	})
+	container.Register(func() repository { return todoRepository{customrouter.Resolve[*store](container)} })
+
+	go customrouter.Resolve[*store](container)
+	<-building
+	time.AfterFunc(50*time.Millisecond, func() { close(finish) })
+	if recovered := inTime(t, func() {
+		if dsn := customrouter.Resolve[repository](container).Store().dsn; dsn != "slow" {
+			panic("got " + dsn)
+		}
+	}); recovered != nil || built.Load() != 1 {
+		t.Fatalf("%v, built %d times", recovered, built.Load())
+	}
+}
+
+// A factory that panics leaves its binding free, so the next one gets the real
+// error too instead of waiting.
+func TestFactoryThatPanicsCanBeTriedAgain(t *testing.T) {
+	tries := 0
+	container := customrouter.NewContainer().Register(func() *store {
+		if tries++; tries == 1 {
+			panic("no connection")
+		}
+		return &store{dsn: "second"}
+	})
+	if recovered := inTime(t, func() { customrouter.Resolve[*store](container) }); recovered != "no connection" {
+		t.Fatalf("panic %v", recovered)
+	}
+	if recovered := inTime(t, func() { customrouter.Resolve[*store](container) }); recovered != nil {
+		t.Fatalf("panic %v", recovered)
 	}
 }

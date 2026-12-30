@@ -71,7 +71,8 @@ internal/resources/assets/js/
 - Vendor libraries as files with a pinned version noted next to them; a bundled library is rebuilt from its own
   folder, never edited by hand.
 - Static files are served from `internal/resources/assets` at `/assets/` (with `Service-Worker-Allowed: /`, so a
-  service worker in `/assets/js/` can use root scope).
+  service worker in `/assets/js/` can use root scope). Anyone can fetch them; a folder is 404, not a list of its files
+  (from v0.1.31).
 
 ## Rich text
 

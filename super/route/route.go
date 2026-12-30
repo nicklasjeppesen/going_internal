@@ -80,7 +80,8 @@ type Query map[string]any
 //	URL("posts.show", map[string]any{"workspace": 1, "id": 4})
 //
 // A route.Query adds a query string. Values are path-escaped. An unknown
-// name, a missing, empty or extra value is an error.
+// name, a missing, empty or extra value is an error, and so is a value that
+// would lead to another address, such as "..".
 func URL(name string, params ...any) (string, error) {
 	registered := lookup(name)
 	if registered == nil {
@@ -118,6 +119,9 @@ func fill(compiled *pattern, params []any) (string, error) {
 
 	values, err := valuesFor(compiled.path, compiled.fields, pathParams)
 	if err != nil {
+		return "", err
+	}
+	if err := compiled.checkValues(values); err != nil {
 		return "", err
 	}
 	generated := compiled.build(values)

@@ -169,3 +169,48 @@ func TestModelByValueWithPointerMethods(t *testing.T) {
 		t.Errorf("a plain struct is still one positional value: %v", err)
 	}
 }
+
+// A browser takes "." and ".." in an address as "here" and "up", also when they
+// are written %2e%2e, so the link went to another page than the route's. Two
+// slashes in front are the address of another site.
+func TestValuesThatLeadToAnotherAddress(t *testing.T) {
+	setup(t)
+	if err := Register("page", "GET", "/{path...}"); err != nil {
+		t.Fatal(err)
+	}
+	for _, testCase := range []struct {
+		name   string
+		params []any
+	}{
+		{"posts.show", []any{1, ".."}},
+		{"posts.show", []any{1, "."}},
+		{"posts.show", []any{map[string]any{"workspace": "..", "id": 4}}},
+		{"files.show", []any{".."}},
+		{"files.show", []any{"../admin"}},
+		{"files.show", []any{"reports/../../admin"}},
+		{"files.show", []any{"reports/."}},
+		{"page", []any{"/evil.example/login"}},
+	} {
+		if got, err := URL(testCase.name, testCase.params...); err == nil {
+			t.Errorf("URL(%q, %v) = %q; want an error", testCase.name, testCase.params, got)
+		}
+	}
+	for _, testCase := range []struct {
+		name, value, want string
+	}{
+		{"files.show", "reports/2026/may.pdf", "/files/reports/2026/may.pdf"},
+		{"files.show", ".well-known/..hidden/a..b", "/files/.well-known/..hidden/a..b"},
+		{"files.show", "...", "/files/..."},
+		{"files.show", "reports/", "/files/reports/"},
+		{"files.show", "%2e%2e", "/files/%252e%252e"},
+		{"files.show", `..\admin`, `/files/..%5Cadmin`},
+		{"page", "evil.example", "/evil.example"},
+	} {
+		if got, err := URL(testCase.name, testCase.value); err != nil || got != testCase.want {
+			t.Errorf("URL(%q, %q) = %q, %v; want %q", testCase.name, testCase.value, got, err, testCase.want)
+		}
+	}
+	if got, err := URL("posts.show", 1, "a/../b"); err != nil || got != "/workspace/1/opslag/a%2F..%2Fb" {
+		t.Errorf("a slash in a value that is one part of the path is escaped: %q, %v", got, err)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nicklasjeppesen/going_internal/super/internal/assets"
 	"github.com/nicklasjeppesen/going_internal/super/logging"
 	middleware "github.com/nicklasjeppesen/going_internal/super/middleware"
 	"github.com/nicklasjeppesen/going_internal/super/request"
@@ -81,8 +82,7 @@ func (app App) Start() {
 	defer stop()
 
 	// Serve static files from the "assets" directory
-	fs := http.FileServer(http.Dir("internal/resources/assets"))
-	app.Router.Handle("GET /assets/", http.StripPrefix("/assets/", withServiceWorkerAllowed(fs)))
+	app.Router.Handle("GET /assets/", assetsHandler("internal/resources/assets"))
 
 	// 2. Setup HTTP layer
 	server := &http.Server{
@@ -174,6 +174,11 @@ func limitRequestBody(next http.Handler, limit int64) http.Handler {
 
 func getPort() string {
 	return ":" + os.Getenv("APP_PORT")
+}
+
+// assetsHandler serves the files in folder at /assets/.
+func assetsHandler(folder string) http.Handler {
+	return http.StripPrefix("/assets/", withServiceWorkerAllowed(assets.Handler(http.Dir(folder))))
 }
 
 // withServiceWorkerAllowed sets the Service-Worker-Allowed header to "/" so

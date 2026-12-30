@@ -12,12 +12,12 @@ import (
 	"strings"
 
 	constants "github.com/nicklasjeppesen/going_internal/super/constants"
+	"github.com/nicklasjeppesen/going_internal/super/internal/assets"
 )
 
 func ViewRoter(router *http.ServeMux, embeddedFiles embed.FS) {
 
-	fs := http.FileServer(http.Dir("view/public"))
-	router.Handle("/", fs)
+	router.Handle("/", assets.Handler(http.Dir("view/public")))
 
 	// In development, proxy requests to Vite dev server
 	if os.Getenv(constants.App_env) == constants.Dev {
@@ -44,6 +44,6 @@ func ViewRoter(router *http.ServeMux, embeddedFiles embed.FS) {
 	if _err != nil {
 		log.Fatal(_err)
 	}
-	router.Handle("GET /assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(content))))
+	router.Handle("GET /assets/", http.StripPrefix("/assets/", assets.Handler(http.FS(content))))
 
 }

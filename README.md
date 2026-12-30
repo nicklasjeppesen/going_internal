@@ -129,6 +129,7 @@ route.URL("posts.index", workspace)    // "/workspace/3/opslag"
 
 Every value a model gives must be a placeholder of the route
 (`route.URL("posts.index", post)` is an error: `{id}` is not in that path).
+A value that would lead to another address, such as `..`, is an error too.
 
 **Templates.** The core template function `route` takes the same arguments.
 A wrong route fails the render (a 500), it never prints an empty `href`:

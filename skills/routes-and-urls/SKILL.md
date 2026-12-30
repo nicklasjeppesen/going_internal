@@ -18,7 +18,8 @@ README's "Named routes and URLs".
 - `router.Resource("/posts", new(PostController))` adds the CRUD routes the controller has. `Only` and `Except` limit
   them, in any order.
 - **Every route has a name**, `area.action` (`posts.index`, `posts.show`, `posts.comments.store`).
-- Go 1.22 mux patterns: `/{$}` is the exact root, `{id}` a path value.
+- Go 1.22 mux patterns: `/{$}` is the exact root, `{id}` a path value. `/` alone matches every address without a route
+  of its own.
 - Plain HTML forms only send GET and POST, so a form-driven delete is `POST …/delete` (or your app's word for it).
 - Things that belong to a parent (a team, a project, a tenant) live under it, `/teams/{team}/posts/{id}`, and are
   looked up inside it (see `auth-and-security`).
@@ -56,7 +57,8 @@ name, never put together from strings (`"/posts/" + id`, `{{.URL}}/edit`, `print
   (`{{route "comments.destroy" .TeamID .ID}}`) and `(query "page" 2)` for a query string; an anchor is plain text
   after it.
 - `RedirectRoute` builds its URL when the redirect runs, so a mistake the check below can't see is a 500 in that
-  request. `route.URL` returns `(string, error)` where you want to handle it.
+  request. `route.URL` returns `(string, error)` where you want to handle it, such as for a value from the user: `..` and
+  `.` are errors (from v0.1.31), since a browser would go to another address.
 - `internal/tests/routes/route_names_test.go` runs `route.VerifyGoFiles` and `route.VerifyTemplates`: an unknown
   name, an unknown `.Param` name or a wrong number of values fails the tests instead of panicking on a page. A route
   that exists only behind a feature flag is named through a variable, so the static check skips it.
