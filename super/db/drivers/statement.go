@@ -289,6 +289,15 @@ func (statement *statement) IsLimited_() bool {
 	return len(statement.Conditions) > 0 || statement.withLimit || statement.withOffSet || statement.statementError != nil
 }
 
+// conditionsOnly is a copy of query without its ordering, limit and lock.
+func conditionsOnly(query statement) statement {
+	copied := query
+	copied.Conditions, copied.Params = slices.Clone(query.Conditions), slices.Clone(query.Params)
+	copied.orderBy, copied.groupStarts, copied.lockClause = nil, nil, ""
+	copied.withLimit, copied.limit, copied.withOffSet, copied.offSet = false, 0, false, 0
+	return copied
+}
+
 // ─── Times ───────────────────────────────────────────────────────────────────
 
 // Times are in UTC, both the ones Going sends (InUTC) and the ones the database

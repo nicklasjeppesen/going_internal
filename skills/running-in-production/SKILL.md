@@ -17,7 +17,8 @@ Going's docs: `.agents/skills/writing-going-apps/scripts/going-docs.sh app`.
   `openssl rand -hex 32`, and keep it: it signs and encrypts.
 - **`DB_ENCRYPTION_KEYS`**, when a row has `Encrypted` columns (`openssl rand -base64 32`): keep a copy, but not with the
   database's backups. Losing it loses the data. To replace a key, put the new one first (`<new>,<old>`), `Update()`
-  every encrypted row (`.WithDeleted()` too, when the row has soft delete), and only then remove the old one.
+  every encrypted row (`.WithDeleted()` too, when the row has soft delete), and only then remove the old one. The job
+  that packs a `SearchIndex` encrypts its blocks again by itself.
 - **Logs** (from v0.1.23) go to standard error. Set `LOG_FORMAT=json` when a log service reads them, and leave it empty
   locally. `LOG_LEVEL` is `debug`, `info` (when empty), `warn` or `error`; `debug` logs every query, so don't leave it on.
   A query over `DB_SLOW_QUERY_MS` (500 when empty, 0 is off) is logged as `slow query`, without its values; raw SQL isn't

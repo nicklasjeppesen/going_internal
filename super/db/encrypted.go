@@ -39,9 +39,10 @@ type encryptedCast[T ~string] struct {
 // plain text, so keep it out of ToJson with `json:"-"` when it is secret there
 // too. The keys are in DB_ENCRYPTION_KEYS.
 //
-// The database can't search or sort an encrypted column: add a BlindIndex and
-// use WhereEncrypted. The value is bound to its table and column, so renaming
-// either makes the stored values unreadable.
+// The database can't search or sort an encrypted column. Add a BlindIndex to find
+// the rows with exactly a value (WhereEncrypted), or a SearchIndex to find those
+// with a word or a part of one in the text (SearchEncrypted). The value is bound
+// to its table and column, so renaming either makes the stored values unreadable.
 //
 //	"cpr":       Encrypted(&user.Cpr),
 //	"cpr_index": BlindIndex(&user.Cpr),
@@ -173,7 +174,7 @@ func (dbsys *SystemFields) searchError(column string) error {
 	name := column[strings.LastIndex(column, ".")+1:]
 	switch dbsys.Columns[name].(type) {
 	case indexField, encryptedField:
-		return fmt.Errorf("db: %s.%s is encrypted and can't be compared or sorted by the database, use WhereEncrypted with a BlindIndex", dbsys.Table, name)
+		return fmt.Errorf("db: %s.%s is encrypted and can't be compared or sorted by the database, use WhereEncrypted with a BlindIndex, or SearchEncrypted with a SearchIndex", dbsys.Table, name)
 	}
 	return nil
 }
