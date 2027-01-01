@@ -152,6 +152,10 @@ func (dbsys *SystemFields) columnToWrite(column string) (any, error) {
 	if index, ok := dbsys.Columns[column].(indexField); ok {
 		return dbsys.indexToWrite(column, index)
 	}
+	if _, ok := dbsys.Columns[column].(searchIndexField); ok {
+		_, err := dbsys.searchIndex(column)
+		return nil, err // PackSearchIndexes puts the row in a block
+	}
 	if stored, unchanged := dbsys.unchangedColumn(column); unchanged {
 		if stored.readError != nil {
 			return nil, fmt.Errorf("its value couldn't be read and would be lost: %w", stored.readError)
@@ -171,6 +175,10 @@ func (dbsys *SystemFields) columnToUpdate(column string) (value any, changed boo
 		stored, known := dbsys.storedRow.column(column)
 		text, _ := value.(string)
 		return value, !known || stored.isNull != (value == nil) || stored.encrypted != text, err
+	}
+	if _, ok := dbsys.Columns[column].(searchIndexField); ok {
+		index, err := dbsys.searchIndex(column)
+		return nil, err == nil && dbsys.isSearchedChanged(index), err
 	}
 	stored, unchanged := dbsys.unchangedColumn(column)
 	if unchanged && stored.readError == nil && !(dbsys.isEncrypted(column) && hasOldKey(stored)) {

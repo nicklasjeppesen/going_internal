@@ -55,6 +55,12 @@ func (parent *SQLite) Clone() types.IDrivers {
 	return newSQLite(parent.ctx, parent.path)
 }
 
+func (parent *SQLite) CloneQuery_() types.IDrivers {
+	copied := newSQLite(parent.ctx, parent.path)
+	copied.statement = conditionsOnly(parent.statement)
+	return copied
+}
+
 // Open returns the shared connection pool for the database. Do not Close it.
 func (parent *SQLite) Open(connectionString string) *sql.DB {
 	dsn, known := sqliteDSNs.Load(connectionString)

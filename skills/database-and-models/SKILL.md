@@ -75,12 +75,52 @@ For personal data and secrets that must not be readable in the database or its b
 - **Search** with `.WhereEncrypted("cpr", value)`, naming the encrypted column, not the index. Exact matches only, and
   case counts: normalise the text the same way before saving and searching. `Where`, `WhereIn`, `Or`, `OrderBy` and
   `CountBy` on the column fail the query; `WhereNull`/`WhereNotNull` work.
-- To search on a part (the last four digits), give it its own field with `Encrypted` and `BlindIndex`. No `LIKE`: narrow
-  the rows with a plain column and search them in Go.
+- To search on a part that is always the same (the last four digits), give it its own field with `Encrypted` and
+  `BlindIndex`. For words in a text see "Searching in encrypted texts". There is no `LIKE`.
 - The index shows which rows share a value, so never use it for a field with few possible values. Its column must
   allow `NULL` (an empty text has no index). That is an exception to "every column `NOT NULL`" below. `UNIQUE` works.
 - Never rename the table or the column: the values can't be read afterwards. Existing plain text isn't encrypted for
   you: add a new column and copy it over in Go.
+
+## Searching in encrypted texts (from v0.1.35)
+
+For finding a word, or a part of one, in an `Encrypted` column (messages, notes). `SearchIndex` keeps the texts of up to
+500 rows together in one encrypted block, which a search reads instead of every row. It uses little memory, and 50,000
+messages take about 0.05 seconds.
+
+```go
+"chat_id":    &message.ChatId,
+"body":       Encrypted(&message.Body),
+"body_block": SearchIndex(&message.Body, &message.ChatId), // with the group: who may see the row
+```
+
+The migration. `search_blocks` is made once for the app, from `db.SearchSchema("sqlite")` or `("Postgres")`, and each
+index has a column and two indexes:
+
+```sql
+ALTER TABLE messages ADD COLUMN body_block BIGINT;
+CREATE INDEX messages_body_block ON messages (body_block) WHERE body_block IS NOT NULL;
+CREATE INDEX messages_body_loose ON messages (chat_id, id) WHERE body_block IS NULL;
+```
+
+```go
+query := Message{}.DB(ctx).With("User").Where("hidden", false)
+messages := query.SearchEncrypted("body", "fred", 50, chatIDs...) // the newest 50 with "fred" in them
+if err := query.Err(); err != nil {
+```
+
+- **The groups are the access check**: give the ids of those the user may see, looked up on the server. Without any,
+  nothing is found. The group is an `int64` field with a column of its own, never `NULL`. Leave it out of `SearchIndex` only
+  when everybody may see every row.
+- The query's conditions and `With` count, its `OrderBy`, `Limit` and `OffSet` don't. Case and line breaks don't
+  matter.
+- **Add a job** that calls `Message{}.DB(job.Ctx()).PackSearchIndexes()` every five minutes. New and changed rows are
+  found right away, but one by one, until it has put them in a block. The first time it takes every row there is: some
+  seconds for 50,000. It also repairs what raw SQL and `ON DELETE CASCADE` did.
+- `Update()` and `Delete()` take the old text out of its block in the same transaction. Raw SQL doesn't, until the job
+  has run: change searched rows through the model.
+- A table with a trigger that sets `updated_at` gets a new one when the job runs. Going sets it itself: drop the trigger.
+- The blocks are a copy. `DELETE FROM search_blocks`, and the job makes them again.
 
 ## Soft delete (from v0.1.23)
 

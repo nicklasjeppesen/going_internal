@@ -32,6 +32,10 @@ type IDrivers interface {
 	// conditions, for a query that must not inherit this one's.
 	Clone() IDrivers
 
+	// CloneQuery_ is Clone with this query's table, scope and conditions, but not
+	// its ordering, limit or lock. More conditions on it don't change this one.
+	CloneQuery_() IDrivers
+
 	// Terminate functions. Database errors are returned (or, for the read
 	// functions, logged with an empty result and kept for ReadError_) — never
 	// fatal, so one failing query only fails its own request.

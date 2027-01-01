@@ -721,7 +721,22 @@ func (parent *ParentDB[T]) Update() error {
 	if err != nil {
 		return fmt.Errorf("update %s: %w", child.GetTable(), err)
 	}
-	if err := parent.updateRow(append(slices.Clone(columns), "updated_at"), append(slices.Clone(values), time.Now())); err != nil {
+	update := func() error {
+		return parent.updateRow(append(slices.Clone(columns), "updated_at"), append(slices.Clone(values), time.Now()))
+	}
+	if indexes, err := parent.searchIndexes(columns...); err != nil {
+		return fmt.Errorf("update %s: %w", child.GetTable(), err)
+	} else if len(indexes) > 0 && child.PrimaryKey() != nil {
+		err = parent.atomically(func(conn DBTX) error {
+			if _, err := parent.leaveBlocks(conn, indexes, parent.writeDriver().Where_("id", []any{child.PrimaryKey()})); err != nil {
+				return fmt.Errorf("update %s: %w", child.GetTable(), err)
+			}
+			return update()
+		})
+		if err != nil {
+			return err
+		}
+	} else if err := update(); err != nil {
 		return err
 	}
 	model.wrote(columns, values, _db)
@@ -786,14 +801,24 @@ func (parent *ParentDB[T]) ForceDelete() error {
 
 func (parent *ParentDB[T]) forceDelete() error {
 	child := *parent.dbChild
+	if child.PrimaryKey() == nil && parent.queryError != nil {
+		return parent.queryError
+	}
+	indexes, err := parent.searchIndexes(child.GetKeys()...)
+	if err != nil {
+		return fmt.Errorf("delete from %s: %w", child.GetTable(), err)
+	}
 	if child.PrimaryKey() == nil {
-		if parent.queryError != nil {
-			return parent.queryError
+		if len(indexes) > 0 {
+			return parent.deleteSearched(indexes, parent.queryDriver())
 		}
 		return parent.queryDriver().Delete_(parent.DbConn(), nil)
 	}
 	if err := parent.runCallbacks("BeforeDelete"); err != nil {
 		return fmt.Errorf("delete from %s: %w", child.GetTable(), err)
+	}
+	if len(indexes) > 0 {
+		return parent.deleteSearched(indexes, parent.writeDriver().Where_("id", []any{child.PrimaryKey()}))
 	}
 	return parent.writeDriver().Delete_(parent.DbConn(), child.PrimaryKey())
 }

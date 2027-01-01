@@ -178,6 +178,8 @@ Release notes from earlier upgrades:
   `route.URL`, so values are escaped, `{$}` and `{path...}` work, and an empty value gives no link but a line in the log.
 - v0.1.33: `art route:list [text]` shows the routes with their middleware (see `routes-and-urls`). Nothing to change in the
   app; list it under "Commands" in `AGENTS.md`.
+- v0.1.35: search for a part of a text in an encrypted column with `SearchIndex` and `SearchEncrypted` (see
+  `database-and-models`). Nothing to change in the app, except that an own `IDrivers` needs `CloneQuery_`.
 
 ## 5. Verify
 

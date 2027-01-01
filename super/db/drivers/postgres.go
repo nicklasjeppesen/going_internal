@@ -79,6 +79,12 @@ func (parent *PostgresDB) Clone() types.IDrivers {
 	return newPostgresDB(parent.ctx, parent.connectionString)
 }
 
+func (parent *PostgresDB) CloneQuery_() types.IDrivers {
+	copied := newPostgresDB(parent.ctx, parent.connectionString)
+	copied.statement = conditionsOnly(parent.statement)
+	return copied
+}
+
 // Open returns the shared connection pool for the database. Do not Close it.
 func (parent *PostgresDB) Open(connectionString string) *sql.DB {
 	return sharedPool("postgres", postgresDSN(connectionString))
