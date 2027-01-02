@@ -42,6 +42,34 @@ func TestFindsPartsOfTextsBeforeAndAfterPacking(t *testing.T) {
 	})
 }
 
+func TestEachWordIsSearchedForOnItsOwn(t *testing.T) {
+	onEach(t, func(t *testing.T, pool *sql.DB) {
+		post(t, 1, "Bamses billedbog")
+		post(t, 1, "En billedbog\nom en BAMSE og en kanin")
+		post(t, 1, "Bamses tur")
+		post(t, 2, "Bamses billedbog i en anden chat")
+		check := func() {
+			t.Helper()
+			for _, text := range []string{"bamse billedbog", "billedbog bamse", "BOG  bam\n", "bamse bamse billed"} {
+				wantFound(t, text, first, "En billedbog\nom en BAMSE og en kanin", "Bamses billedbog")
+			}
+			wantFound(t, "kanin bamse", first, "En billedbog\nom en BAMSE og en kanin")
+			wantFound(t, "bamses billedbog", first, "Bamses billedbog")
+			wantFound(t, "tur kanin", first) // not in the same text
+			wantFound(t, "bamser billedbog", first)
+			wantFound(t, "bamse løve", first)
+		}
+		check()
+		pack(t, 4)
+		check()
+
+		// The block still has the old text, but the row decides.
+		execute(t, pool, `UPDATE messages SET body = (SELECT other.body FROM messages other WHERE other.id = 3) WHERE id = 1`)
+		wantFound(t, "billedbog bamses", first)
+		wantFound(t, "bamse billedbog", first, "En billedbog\nom en BAMSE og en kanin")
+	})
+}
+
 func TestOnlyTheGivenGroupsAreSearched(t *testing.T) {
 	onEach(t, func(t *testing.T, pool *sql.DB) {
 		post(t, 1, "secret one")

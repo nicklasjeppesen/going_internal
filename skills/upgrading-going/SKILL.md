@@ -180,6 +180,9 @@ Release notes from earlier upgrades:
   app; list it under "Commands" in `AGENTS.md`.
 - v0.1.35: search for a part of a text in an encrypted column with `SearchIndex` and `SearchEncrypted` (see
   `database-and-models`). Nothing to change in the app, except that an own `IDrivers` needs `CloneQuery_`.
+- v0.1.36: `SearchEncrypted` looks for each word on its own, in any order, so `bear book` finds "The bears' book". Before,
+  the search had to be in the text in one piece. An app that splits the search into words itself can stop doing it; one
+  that needs the words next to each other checks that in the rows it gets. The blocks are the same: nothing to migrate.
 
 ## 5. Verify
 

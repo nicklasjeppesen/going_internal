@@ -57,10 +57,15 @@ func TestSearchingIsLikeReadingEveryRow(t *testing.T) {
 					t.Fatal(err)
 				}
 			default:
-				text, chats, limit := []string{"fred", "dag", "kaffe", "E K", "nej"}[random.IntN(5)], []int64{1, 3}, 1+random.IntN(60)
+				searches := []string{"fred", "dag", "kaffe", "E K", "nej", "dag fred", "møde KAF", "nej dag"}
+				text, chats, limit := searches[random.IntN(len(searches))], []int64{1, 3}, 1+random.IntN(60)
 				var want []int64
 				for id, row := range rows {
-					if slices.Contains(chats, row.Chat_id) && strings.Contains(strings.ToLower(row.Body), strings.ToLower(text)) {
+					found := slices.Contains(chats, row.Chat_id)
+					for _, word := range strings.Fields(strings.ToLower(text)) {
+						found = found && strings.Contains(strings.ToLower(row.Body), word)
+					}
+					if found {
 						want = append(want, id)
 					}
 				}

@@ -105,15 +105,18 @@ CREATE INDEX messages_body_loose ON messages (chat_id, id) WHERE body_block IS N
 
 ```go
 query := Message{}.DB(ctx).With("User").Where("hidden", false)
-messages := query.SearchEncrypted("body", "fred", 50, chatIDs...) // the newest 50 with "fred" in them
+messages := query.SearchEncrypted("body", "bear book", 50, chatIDs...) // the newest 50 with both words
 if err := query.Err(); err != nil {
 ```
 
 - **The groups are the access check**: give the ids of those the user may see, looked up on the server. Without any,
   nothing is found. The group is an `int64` field with a column of its own, never `NULL`. Leave it out of `SearchIndex` only
   when everybody may see every row.
-- The query's conditions and `With` count, its `OrderBy`, `Limit` and `OffSet` don't. Case and line breaks don't
-  matter.
+- **Every word must be in the text**, in any order, and it may be a part of a longer one: `bear book` finds "The bears'
+  book" (from v0.1.36; before, the search had to be in the text in one piece). Case doesn't matter. Words are split at
+  spaces only, so `bear, book` looks for `bear,` with the comma. It knows no grammar and no typos: `bears` doesn't find
+  "bear".
+- The query's conditions and `With` count, its `OrderBy`, `Limit` and `OffSet` don't.
 - **Add a job** that calls `Message{}.DB(job.Ctx()).PackSearchIndexes()` every five minutes. New and changed rows are
   found right away, but one by one, until it has put them in a block. The first time it takes every row there is: some
   seconds for 50,000. It also repairs what raw SQL and `ON DELETE CASCADE` did.

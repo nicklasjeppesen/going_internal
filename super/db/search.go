@@ -20,10 +20,11 @@ const (
 	searchTries   = 3
 )
 
-// SearchEncrypted returns the rows with text somewhere in the Encrypted column,
-// also inside a word, newest (highest id) first and at most limit of them. Upper
-// and lower case are the same, and so are a space and a new line. The column
-// needs a SearchIndex.
+// SearchEncrypted returns the rows with every word of text somewhere in the
+// Encrypted column, newest (highest id) first and at most limit of them. A word
+// may be a part of a longer one, and their order doesn't matter: "book bear" finds
+// "The bears' book". Upper and lower case are the same. The column needs a
+// SearchIndex.
 //
 // Only rows in groups are found: the chats the user is in, never all of them.
 // Without a group nothing is found. An index without a group takes none.
@@ -41,10 +42,10 @@ func (parent *ParentDB[T]) SearchEncrypted(column, text string, limit int, group
 		return Collection[T]{}
 	}
 	index, err := parent.searchIndexOf(column)
-	needle := searchable(text)
+	words := searchedWords(text)
 	switch {
 	case err != nil:
-	case needle == "":
+	case len(words) == 0:
 		err = fmt.Errorf("db: SearchEncrypted: can't search %s.%s for an empty text", index.table, column)
 	case limit < 1:
 		err = fmt.Errorf("db: SearchEncrypted: the limit must be at least 1, not %d", limit)
@@ -67,7 +68,7 @@ func (parent *ParentDB[T]) SearchEncrypted(column, text string, limit int, group
 	// in both places. Then a block was written, and the search starts over.
 	blocks, err := parent.blocksOf(index, groups)
 	for try := 1; err == nil; try++ {
-		search := blockSearch[T]{parent: parent, index: index, groups: groups, needle: needle, limit: limit, blocks: blocks}
+		search := blockSearch[T]{parent: parent, index: index, groups: groups, words: words, limit: limit, blocks: blocks}
 		if err = search.run(); err != nil {
 			break
 		}
@@ -96,6 +97,22 @@ func (parent *ParentDB[T]) searchIndexOf(column string) (searchIndex, error) {
 		}
 	}
 	return searchIndex{}, fmt.Errorf("db: SearchEncrypted: %s.%s has no SearchIndex", (*parent.dbChild).GetTable(), column)
+}
+
+// searchedWords are the different words of a search, as searchable writes them.
+// The longest are first: the fewest texts have those, so the rest of a search
+// rarely has to look for more than one.
+func searchedWords(text string) []string {
+	words := strings.Fields(searchable(text))
+	slices.SortFunc(words, func(first, second string) int {
+		return cmp.Or(cmp.Compare(len(second), len(first)), strings.Compare(first, second))
+	})
+	return slices.Compact(words)
+}
+
+// hasEvery reports whether each word is somewhere in text.
+func hasEvery(words []string, text string) bool {
+	return !slices.ContainsFunc(words, func(word string) bool { return !strings.Contains(text, word) })
 }
 
 // blockPlace is a block without its texts.
@@ -128,7 +145,7 @@ type blockSearch[T types.IDB[T]] struct {
 	parent *ParentDB[T]
 	index  searchIndex
 	groups []int64
-	needle string
+	words  []string // every one of them must be in the text
 	limit  int
 
 	blocks   []blockPlace     // not read yet
@@ -136,7 +153,7 @@ type blockSearch[T types.IDB[T]] struct {
 	looseEnd bool             // every loose row has been read
 	loose    int64            // the rows with a lower id haven't
 
-	matches  []int64        // rows with the text, not confirmed
+	matches  []int64        // rows with the words, not confirmed
 	seen     map[int64]bool // every row that has been in matches
 	found    Collection[T]
 	failures []error
@@ -193,7 +210,7 @@ func (search *blockSearch[T]) newestUnread() int64 {
 }
 
 func (search *blockSearch[T]) match(text searchText) {
-	if strings.Contains(text.text, search.needle) && !search.seen[text.row] {
+	if hasEvery(search.words, text.text) && !search.seen[text.row] {
 		search.seen[text.row] = true
 		search.matches = append(search.matches, text.row)
 	}
@@ -238,7 +255,7 @@ func (search *blockSearch[T]) readRowsOf(block int64) error {
 	return err
 }
 
-// readRows looks for the text in the rows that query finds. last is the last of
+// readRows looks for the words in the rows that query finds. last is the last of
 // them, and count how many there were.
 func (search *blockSearch[T]) readRows(query types.IDrivers) (last int64, count int, err error) {
 	rows := query.Get_(search.parent.DbConn(), []string{"id", search.index.text})
@@ -284,7 +301,7 @@ func (search *blockSearch[T]) fetch(blocks []blockPlace) error {
 }
 
 // confirm gets the rows with the query's own conditions. They must still be in
-// one of the groups and have the text: the blocks never decide who sees a row.
+// one of the groups and have the words: the blocks never decide who sees a row.
 func (search *blockSearch[T]) confirm(ids []int64) error {
 	parent := search.parent
 	query := parent.queryDriver()
@@ -315,7 +332,7 @@ func (search *blockSearch[T]) confirm(ids []int64) error {
 		if !ok || len(search.found) == search.limit {
 			continue
 		}
-		if model, ok := any(row).(searchedModel); ok && strings.Contains(searchable(model.plainText(search.index.text)), search.needle) {
+		if model, ok := any(row).(searchedModel); ok && hasEvery(search.words, searchable(model.plainText(search.index.text))) {
 			search.found = append(search.found, row)
 		}
 	}
